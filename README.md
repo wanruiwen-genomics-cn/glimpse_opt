@@ -67,10 +67,11 @@ For most applications, use GLIMPSE2. It is faster, handles much larger reference
 
 - **操作系统 / 架构**：目前仅支持 **Linux `x86_64`**。
 - **CPU 指令集（重要）**：
-  - `phase/makefile` 在 `x86_64` 下默认启用 `-mavx512f -mavx512dq -mavx512bw -mavx512vl -mavx512bf16`，`obj/conditioning_set.o` 另启用 `-mbmi2 -mgfni`。
+  - `phase/makefile` 在 `x86_64` 下默认启用 `-mavx512f -mavx512dq -mavx512bw -mavx512vl`（`obj/conditioning_set.o` 另启用 `-mbmi2`，已移除未使用的 `-mgfni`）。
+  - `AVX-512 BF16`（`-mavx512bf16`）默认根据构建机 `/proc/cpuinfo` 的 `avx512_bf16` 自动检测，也可用 `USE_BF16=0` / `USE_BF16=1` 显式覆盖；关闭时自动回退到标量 round-to-nearest-even 实现，可兼容 **Intel Skylake-SP / Cascade Lake / Ice Lake-SP** 等不含 BF16 的 AVX-512 服务器。
   - `split_reference/makefile` 对 `obj/ref_genotype_reader.o` 启用 `-mavx2 -mbmi2`。
-  - 当前代码**不包含运行时 CPUID 动态分发**，在不支持 AVX-512 / AVX-512BF16 / GFNI 的旧 CPU 上运行会触发 `SIGILL`（例如需要 Intel Sapphire Rapids / AMD Zen 4 及以上）。
-- **编译器**：需支持 `-mavx512bf16` 与 C++17（建议 GCC ≥ 10；已验证环境为 GCC 11.4 + Intel Xeon Gold 6442Y）。
+  - 当前代码**不包含运行时 CPUID 动态分发**，构建产物需在支持对应指令集的 CPU 上运行（否则会触发 `SIGILL`）；在不支持 AVX-512 的机器上仍无法直接运行 `phase`。
+- **编译器**：支持 C++17 即可；启用 `USE_BF16=1` 时需支持 `-mavx512bf16`（建议 GCC ≥ 10；已验证环境为 GCC 11.4 + Intel Xeon Gold 6442Y）。
 - **系统依赖（Debian / Ubuntu）**：
 
 ```bash
@@ -100,6 +101,10 @@ make system -j"$(nproc)"
 - 按子目录单独编译示例：
   ```bash
   make -C phase system -j"$(nproc)"
+  ```
+- 若在支持 BF16 的构建机上为 Skylake-SP / Cascade Lake / Ice Lake-SP 等无 BF16 的 AVX-512 服务器交叉打包，可显式关闭 BF16（切换参数前先 `clean`）：
+  ```bash
+  make -C phase clean && make system USE_BF16=0 -j"$(nproc)"
   ```
 
 编译产物位于各子目录 `bin/` 下：
@@ -158,7 +163,7 @@ ligate/bin/GLIMPSE2_ligate \
 #### 4. 已知限制
 
 - **暂不支持 `aarch64` / macOS Apple Silicon 开箱编译**：`third_party/simde/simde/x86/{avx2,fma}.h` 当前仅包含 x86 `#include <immintrin.h>` 占位实现，且 `split_reference/makefile` 无条件启用 `-mavx2 -mbmi2`。
-- **无非 AVX-512 编译开关**：目前 `phase/makefile` 未提供禁用 `-mavx512bf16` / `-mgfni` 的回退选项。
+- **无非 AVX-512 编译开关**：虽然已支持 `USE_BF16=0` 兼容不含 BF16 的 AVX-512 CPU，但目前 `phase/makefile` 仍依赖 `AVX-512 F/DQ/BW/VL` 与 `BMI2`（`conditioning_set.cpp` 直接调用 `_pext_u64`），尚无纯 AVX2 / 标量回退开关。
 - **上游 `Dockerfile`**：`Dockerfile` 与 `docker-build.sh` 保留自官方 GLIMPSE 2.1.0，尚未针对本仓库的 AVX-512BF16 / GFNI 编译要求调整；如需运行官方原版镜像，可使用 `docker pull simrub/glimpse:2.1.0`。
 
 ### Citation
