@@ -13,7 +13,21 @@
 [![Docker hub](https://img.shields.io/docker/pulls/simrub/glimpse)](https://hub.docker.com/r/simrub/glimpse/)
 [![GitHub license](https://img.shields.io/badge/license-MIT-green.svg)](https://github.com/odelaneau/GLIMPSE/blob/master/LICENSE)
 
-**[Website](https://odelaneau.github.io/GLIMPSE/)** · **[Install](https://odelaneau.github.io/GLIMPSE/install/)** · **[Tutorial](https://odelaneau.github.io/GLIMPSE/tutorial/getting-started/)** · **[Documentation](https://odelaneau.github.io/GLIMPSE/tools/)** · **[Changelog](https://odelaneau.github.io/GLIMPSE/changelog/)**
+**[Website](https://odelaneau.github.io/GLIMPSE/)** · **[Install](https://odelaneau.github.io/GLIMPSE/install/)** · **[Tutorial](https://odelaneau.github.io/GLIMPSE/tutorial/getting-started/)** · **[Documentation](https://odelaneau.github.io/GLIMPSE/tools/)** · **[Changelog](https://odelaneau.github.io/GLIMPSE/changelog/)** · **[性能优化报告](bench/GLIMPSE2_Optimization_Report.md)**
+
+---
+
+### Optimization Fork (`glimpse_opt`)
+
+本仓库是基于官方 **GLIMPSE2 v2.1.0**（基线提交 `98da8f8`）的性能优化版本，命令行接口与输入输出格式完全兼容官方原版，并保留完整上游提交历史便于对比 `git diff 98da8f8..HEAD`。
+
+- **性能与精度报告**：[`bench/GLIMPSE2_Optimization_Report.md`](bench/GLIMPSE2_Optimization_Report.md)（基准汇总见 [`bench/benchmark_summary.tsv`](bench/benchmark_summary.tsv)）
+- **实测亮点**（双路 x86_64，48 物理核，376 GB 内存，同输入同默认参数对比官方静态发布版）：
+  - **端到端提速**：2.7× – 11.9×（常规 4 Mb 窗口 4.2× – 4.5×，16.3 万真实人群队列 6.56×，全染色体 `chr1` 切分 11.85×）
+  - **峰值内存下降**：常规场景降低 32% – 38%，50 万模拟样本全量场景降低 93.2%（24.0 GB → 1.62 GB）
+  - **确定性与一致性**：`chunk` / `split_reference` / `ligate` 输出逐字节一致，`phase` 多线程结果跨线程 100% 可复现，留出验证精度与原版等价
+
+---
 
 ### What is GLIMPSE2?
 
@@ -47,53 +61,105 @@ For most applications, use GLIMPSE2. It is faster, handles much larger reference
 - [SHAPEIT5](https://odelaneau.github.io/shapeit5/) phases large sequencing cohorts, with a focus on rare variants. Use it to build the phased reference panel that GLIMPSE2 imputes from.
 - [IMPUTE5](https://jmarchini.org/software/) imputes SNP array data against large reference panels.
 
-### Building from source
+### Building from source（编译与使用）
 
-GLIMPSE2 supports **Linux x86_64**, **Linux aarch64**, and **macOS ARM64 (Apple Silicon)**.
+#### 1. 环境与硬件要求
 
-<details>
-<summary><b>macOS (Apple Silicon)</b></summary>
-
-```bash
-brew install htslib boost libdeflate
-git clone --recursive https://github.com/odelaneau/GLIMPSE.git
-cd GLIMPSE
-make system
-```
-</details>
-
-<details>
-<summary><b>Linux (Debian/Ubuntu)</b></summary>
+- **操作系统 / 架构**：目前仅支持 **Linux `x86_64`**。
+- **CPU 指令集（重要）**：
+  - `phase/makefile` 在 `x86_64` 下默认启用 `-mavx512f -mavx512dq -mavx512bw -mavx512vl -mavx512bf16`，`obj/conditioning_set.o` 另启用 `-mbmi2 -mgfni`。
+  - `split_reference/makefile` 对 `obj/ref_genotype_reader.o` 启用 `-mavx2 -mbmi2`。
+  - 当前代码**不包含运行时 CPUID 动态分发**，在不支持 AVX-512 / AVX-512BF16 / GFNI 的旧 CPU 上运行会触发 `SIGILL`（例如需要 Intel Sapphire Rapids / AMD Zen 4 及以上）。
+- **编译器**：需支持 `-mavx512bf16` 与 C++17（建议 GCC ≥ 10；已验证环境为 GCC 11.4 + Intel Xeon Gold 6442Y）。
+- **系统依赖（Debian / Ubuntu）**：
 
 ```bash
-sudo apt install build-essential libboost-iostreams-dev libboost-program-options-dev libboost-serialization-dev libhts-dev libdeflate-dev libbz2-dev liblzma-dev libcurl4-openssl-dev libssl-dev zlib1g-dev
-git clone --recursive https://github.com/odelaneau/GLIMPSE.git
-cd GLIMPSE
-make system
+sudo apt install -y build-essential pkg-config \
+  libboost-iostreams-dev libboost-program-options-dev libboost-serialization-dev \
+  libhts-dev libdeflate-dev libbz2-dev liblzma-dev \
+  libcurl4-openssl-dev libssl-dev zlib1g-dev
 ```
 
-On aarch64, also install `clang`: the build uses it by default there because it makes GLIMPSE2_phase much faster.
-</details>
+> 注：`Dockerfile` 注释提示 HTSlib 1.22 / 1.23 可能导致 `GLIMPSE2_concordance` 崩溃；本仓库优化验证使用自编译 HTSlib 1.24。
 
-For detailed instructions including building dependencies from source, see the [step-by-step guide on the website](https://odelaneau.github.io/GLIMPSE/install/build/).
-
-#### Docker image
-
-Images for each release are on [Docker Hub](https://hub.docker.com/r/simrub/glimpse/), for linux/amd64 and linux/arm64. They contain all the GLIMPSE2 tools plus bcftools, bgzip and tabix, and the tags match the release versions:
+#### 2. 克隆与编译
 
 ```bash
-docker pull simrub/glimpse:2.1.0
-docker run --rm -v "$PWD":/data -w /data simrub/glimpse:2.1.0 GLIMPSE2_phase --help
+git clone https://github.com/wanruiwen-genomics-cn/glimpse_opt.git
+cd glimpse_opt
+make system -j"$(nproc)"
 ```
 
-To build the image yourself from a commit or tag, use `docker-build.sh`:
+编译注意点：
+- **必须使用 `make system`**，不要直接执行 `make`（`common.mk` 默认目标 `all: desktop` 硬编码了上游作者路径 `/home/srubinac/git`）。
+- 仓库已内置 `third_party/simde/simde/x86/{avx2,fma}.h` 占位头，**无需**执行 `git submodule update --init`。
+- 若 HTSlib 安装在自定义目录，可通过 `pkg-config` 指定：
+  ```bash
+  PKG_CONFIG_PATH=/path/to/htslib-install/lib/pkgconfig make system -j"$(nproc)"
+  ```
+- 按子目录单独编译示例：
+  ```bash
+  make -C phase system -j"$(nproc)"
+  ```
+
+编译产物位于各子目录 `bin/` 下：
+- `chunk/bin/GLIMPSE2_chunk`
+- `split_reference/bin/GLIMPSE2_split_reference`
+- `phase/bin/GLIMPSE2_phase`
+- `ligate/bin/GLIMPSE2_ligate`
+- `concordance/bin/GLIMPSE2_concordance`
+- `inspect/bin/GLIMPSE2_inspect`
+
+可选安装到 `PATH`：
 
 ```bash
-./docker-build.sh v2.1.0                             # glimpse:2.1.0 for this machine
-./docker-build.sh v2.1.0 --push ghcr.io/me/glimpse   # both architectures, pushed to a registry
+mkdir -p ~/.local/bin
+cp */bin/GLIMPSE2_* ~/.local/bin/
 ```
 
-See the [Docker page on the website](https://odelaneau.github.io/GLIMPSE/install/docker/) for building by hand and the build options.
+#### 3. 快速使用（4 步标准流程）
+
+仓库自带遗传图谱（`maps/genetic_maps.b38/`、`maps/genetic_maps.b37/`）和示例脚本（`tutorial/step3_script_chunk.sh` ~ `tutorial/step6_script_ligate.sh`）：
+
+```bash
+# 1) 切分染色体区域（以 chr22 为例）
+chunk/bin/GLIMPSE2_chunk \
+  --input reference_sites.vcf.gz \
+  --region chr22 \
+  --map maps/genetic_maps.b38/chr22.b38.gmap.gz \
+  --sequential \
+  --output chunks.chr22.txt \
+  --threads 8
+
+# 2) 拆分参考面板为二进制 .bin（每个参考面板只需执行一次）
+split_reference/bin/GLIMPSE2_split_reference \
+  --reference reference_panel.bcf \
+  --map maps/genetic_maps.b38/chr22.b38.gmap.gz \
+  --input-region "${IRG}" \
+  --output-region "${ORG}" \
+  --output ref_split/panel \
+  --threads 8
+
+# 3) 对每个 chunk 进行定相与插补（支持 --bam-file / --bam-list / --input-gl）
+phase/bin/GLIMPSE2_phase \
+  --bam-file sample.bam \
+  --reference "ref_split/panel_${CHR}_${START}_${END}.bin" \
+  --output "imputed_${CHR}_${START}_${END}.bcf" \
+  --threads 16
+
+# 4) 按顺序拼接各 chunk
+ls -1v imputed_*.bcf > list.chr22.txt
+ligate/bin/GLIMPSE2_ligate \
+  --input list.chr22.txt \
+  --output chr22_ligated.bcf \
+  --threads 8
+```
+
+#### 4. 已知限制
+
+- **暂不支持 `aarch64` / macOS Apple Silicon 开箱编译**：`third_party/simde/simde/x86/{avx2,fma}.h` 当前仅包含 x86 `#include <immintrin.h>` 占位实现，且 `split_reference/makefile` 无条件启用 `-mavx2 -mbmi2`。
+- **无非 AVX-512 编译开关**：目前 `phase/makefile` 未提供禁用 `-mavx512bf16` / `-mgfni` 的回退选项。
+- **上游 `Dockerfile`**：`Dockerfile` 与 `docker-build.sh` 保留自官方 GLIMPSE 2.1.0，尚未针对本仓库的 AVX-512BF16 / GFNI 编译要求调整；如需运行官方原版镜像，可使用 `docker pull simrub/glimpse:2.1.0`。
 
 ### Citation
 
