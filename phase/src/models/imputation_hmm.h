@@ -36,6 +36,9 @@
 template <typename T>
 using aligned_vector32 = std::vector<T, boost::alignment::aligned_allocator < T, 32 > >;
 
+template <typename T>
+using aligned_vector64 = std::vector<T, boost::alignment::aligned_allocator < T, 64 > >;
+
 class imputation_hmm {
 private:
 	conditioning_set * C;
@@ -49,13 +52,24 @@ private:
 	unsigned int alpha_block;			// Sites per block for the current sample; set by resize()
 
 	//DYNAMIC ARRAYS
-	aligned_vector32 < float > Emissions;
-	aligned_vector32 < float > AlphaCheckpoints;	// Forward row at the start of each block
-	aligned_vector32 < float > AlphaBlock;			// Forward rows of the block currently being used
-	aligned_vector32 < float > AlphaSum;
-	aligned_vector32 < float > Beta;
+	aligned_vector64 < float > Emissions;
+	// P8/P10: store block checkpoints in bfloat16 (exact FP32 exponent range, 2x smaller L3/DRAM footprint)
+	aligned_vector64 < uint16_t > AlphaCheckpointsBF16;
+	aligned_vector64 < float > AlphaCheckpointBuf;	// Single unpacked FP32 row for active block start
+	aligned_vector64 < float > AlphaBlock;			// Forward rows of the block currently being used
+	aligned_vector64 < float > AlphaSum;
+	aligned_vector64 < float > Beta;
+
+	// Lazy affine descriptors for the active block: Alpha[first+idx][k] = block_alpha_a[idx] * block_alpha_src[idx][k] + block_alpha_b[idx]
+	std::vector < const float * > block_alpha_src;
+	std::vector < float > block_alpha_a;
+	std::vector < float > block_alpha_b;
+	std::vector < float > block_alpha_sum;
 
 	void forwardSite(const int, const std::vector < bool > &, const float *, float *);
+	void forwardSiteNonFlatFused(const int, const float *, float *, const float, const float);
+	void forwardAffineNoSum(const float *, float *, const float, const float);
+	void forwardSiteNonFlatNoSum(const int, const float *, float *, const float, const float);
 	void recomputeBlock(const int, const std::vector < bool > &);
 
 public:

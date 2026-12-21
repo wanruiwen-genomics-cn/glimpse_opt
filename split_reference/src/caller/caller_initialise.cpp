@@ -83,7 +83,10 @@ void caller::read_files_and_initialise() {
 		vrb.print("Writing file...");
 		tac.clock();
 		{
-			std::ofstream ofs(output_prefix + "_" + reg_out + ".bin", std::ios::binary | std::ios_base::out);
+			std::vector<char> out_buf(1u << 20);
+			std::ofstream ofs;
+			ofs.rdbuf()->pubsetbuf(out_buf.data(), (std::streamsize)out_buf.size());
+			ofs.open(output_prefix + "_" + reg_out + ".bin", std::ios::binary | std::ios_base::out);
 			boost::archive::binary_oarchive oa(ofs);
 			oa << H;
 			oa << V;

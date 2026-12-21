@@ -61,8 +61,23 @@ public:
 
 	//CONDITIONING STATES
 	std::vector < unsigned int > idxHaps_ref;				//Indexes of conditioning_states in ref haplotype_set
-	std::vector < std::vector < unsigned int > > Svar;		//Sparse bitmatrix / Variant first
+	std::vector < std::vector < unsigned int > > Svar;		//Sparse bitmatrix / Variant first (kept for ABI compat)
 	bitmatrix Hvar;									//Plain bitmatrix / Variant first
+
+	//SCRATCH BUFFERS FOR compactSelection (P5/P10: zero per-iter heap allocs)
+	struct rare_node_t { unsigned int k; int next; };
+	struct pext_chunk_t { unsigned int word_idx; uint64_t mask; unsigned int cnt; };
+	std::vector < int > rare_head;
+	std::vector < rare_node_t > rare_nodes;
+	std::vector < uint32_t > seen_hap;
+	uint32_t seen_stamp;
+	std::vector < uint32_t > sub_seen;
+	uint32_t sub_stamp;
+	std::vector < std::pair < int, int > > init_tmp_mac;
+	std::vector < unsigned int > init_tmp_rem;
+	std::vector < unsigned int > common_lrel;
+	std::vector < std::pair < unsigned int, unsigned int > > rare_rel_sites;
+	std::vector < pext_chunk_t > pext_chunks;
 
 	//TRANSITION & EMISSION PROBABILITIES
 	std::vector < float > t;
@@ -92,8 +107,8 @@ public:
 	void clear();		//currently unimplemented; if defined, must reset cached_full_panel_n=0 and transitions_valid=false
 
 	//SELECTION ROUTINES
-	void compactSelection(const int ind, const int iter);
-	void select(const int ind, const int iter);
+	void compactSelection(const int ind, const int iter, fast_local_rng * lrng = nullptr);
+	void select(const int ind, const int iter, fast_local_rng * lrng = nullptr);
 
 	//UPDATE TRANSITION PROBS
 	void updateTransitions();

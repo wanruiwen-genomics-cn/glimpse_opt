@@ -26,13 +26,15 @@
 #include <caller/caller_header.h>
 
 caller::caller():
-		i_workers(0), i_jobs(0), current_stage(0), current_iteration(0), min_gl(1e-10),
+		i_workers(0), i_jobs(0), pool_nthreads(1), pool_gen(0), pool_active(0), pool_stop(false),
+		current_stage(0), current_iteration(0), min_gl(1e-10),
 		input_fmt(InputFormat::BCF), output_fmt(OutputFormat::BCF), output_compr(OutputCompression::ZLIB), bgen_bits(8)
 {
 }
 
 caller::~caller()
 {
+	shutdown_thread_pool();
 	for (int t = 0; t < HMM.size(); t++)
 		delete HMM[t];
 	HMM.clear();
@@ -42,6 +44,69 @@ caller::~caller()
 	for (int t = 0; t < COND.size(); t++)
 		delete COND[t];
 	COND.clear();
+}
+
+void caller::init_thread_pool(int nthreads) {
+	shutdown_thread_pool();
+	pool_nthreads = std::max(1, nthreads);
+	if (pool_nthreads <= 1) return;
+	pool_stop = false;
+	pool_gen = 0;
+	pool_active = 0;
+	pool_workers.reserve(pool_nthreads - 1);
+	for (int tid = 1; tid < pool_nthreads; ++tid) {
+		pool_workers.emplace_back([this, tid]() {
+			uint64_t seen_gen = 0;
+			for (;;) {
+				std::function<void(int)> fn;
+				{
+					std::unique_lock<std::mutex> lk(pool_mtx);
+					pool_cv.wait(lk, [&]() { return pool_stop || pool_gen != seen_gen; });
+					if (pool_stop) return;
+					seen_gen = pool_gen;
+					fn = pool_task;
+				}
+				fn(tid);
+				{
+					std::lock_guard<std::mutex> lk(pool_mtx);
+					if (--pool_active == 0) pool_done_cv.notify_one();
+				}
+			}
+		});
+	}
+}
+
+void caller::shutdown_thread_pool() {
+	if (pool_workers.empty()) return;
+	{
+		std::lock_guard<std::mutex> lk(pool_mtx);
+		pool_stop = true;
+		pool_cv.notify_all();
+	}
+	for (auto & th : pool_workers) {
+		if (th.joinable()) th.join();
+	}
+	pool_workers.clear();
+	pool_nthreads = 1;
+}
+
+void caller::run_parallel(const std::function < void(int) > & fn) {
+	if (pool_nthreads <= 1 || pool_workers.empty()) {
+		fn(0);
+		return;
+	}
+	{
+		std::lock_guard<std::mutex> lk(pool_mtx);
+		pool_task = fn;
+		pool_active = (int)pool_workers.size();
+		++pool_gen;
+		pool_cv.notify_all();
+	}
+	fn(0);
+	{
+		std::unique_lock<std::mutex> lk(pool_mtx);
+		pool_done_cv.wait(lk, [&]() { return pool_active == 0; });
+	}
 }
 
 void caller::phase(std::vector < std::string > & args) {

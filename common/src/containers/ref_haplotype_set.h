@@ -119,6 +119,9 @@ public:
 	std::vector < std::vector < int > > ShapRef;				// Rare alleles per haplotype
 	std::vector < std::vector <int> > SvarRef;
 	bitmatrix HvarRef;								// Bitmatrix of haplotypes, variant first / transpose of Hhap;
+	// Wave 9: haplotype-major transposed common-site bitmatrix (eliminates L3/DRAM thrash at UKB Nrh=300k)
+	std::vector < uint8_t > HvarRefT;
+	size_t HvarRefT_stride;
 
 	std::vector < unsigned char > Ypacked;
 	std::vector < std::vector <int > > A_small_idx;
@@ -134,10 +137,11 @@ public:
 	virtual ~ref_haplotype_set();
 
 	void allocate();
+	void build_HvarRefT(int nthreads);
 	void build_sparsePBWT(const variant_map & M);
-	void update_full_pbwt_ay(const int ref_rac_l, const int l, std::vector<int>& pbwt_ref_idx);
-	void update_small_pbwt_ay(const int ref_rac_l, std::vector<bool> rare_small_haps);
-	void init_small_rare(const variant_map & M, const int k, const int l, const std::vector<int>& pbwt_ref_idx, std::vector<bool>& ref_small_hap, std::vector<int>& map_big_small);
+	void update_full_pbwt_ay(const int ref_rac_l, const int l);
+	void update_small_pbwt_ay(const int ref_rac_l, const std::vector<uint8_t> & rare_small_haps);
+	void init_small_rare(const variant_map & M, const int k, const int l, std::vector<int>& pbwt_ref_idx, bool & pbwt_ref_idx_dirty, std::vector<uint8_t>& ref_small_hap, std::vector<int>& map_big_small, std::vector<std::pair<int,int>>& tmp_pairs);
 	void build_init_common(const int l);
 
 

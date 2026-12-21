@@ -92,36 +92,40 @@ void genotype::initHaplotypeLikelihoods(std::vector < float > & HL, const float 
 
 //Assumes diploid
 void genotype::makeHaplotypeLikelihoods(std::vector < float > & HL, const bool first,const float min_gl) const {
-	std::array<float,3> tmp;
-	float sum;
-
+	const unsigned char * __restrict__ gl = GL.data();
+	float * __restrict__ hl = HL.data();
+	const float one_minus_min = 1.0f - min_gl;
 	for (int l = 0 ; l < n_variants ; l ++) {
 		if (!flat[l]) {
-			tmp[0]=unphred[GL[3*l+0]];
-			tmp[1]=unphred[GL[3*l+1]];
-			tmp[2]=unphred[GL[3*l+2]];
-			sum = tmp[0] + tmp[1] + tmp[2];
-			tmp[0] /= sum;
-			tmp[1] /= sum;
-			tmp[2] /= sum;
-
-			const int condAllele = first?H1[l]:H0[l];
-			HL[2*l+0] = tmp[0+condAllele] / (tmp[0+condAllele] + tmp[1+condAllele]);
-			HL[2*l+1] = tmp[1+condAllele] / (tmp[0+condAllele] + tmp[1+condAllele]);
-
-			if (HL[2*l+0] < min_gl) {HL[2*l+0]=min_gl; HL[2*l+1]=1.0f-min_gl;}
-			if (HL[2*l+1] < min_gl) {HL[2*l+0]=1.0f-min_gl; HL[2*l+1]=min_gl;}
+			const int condAllele = first ? (int)H1[l] : (int)H0[l];
+			const float a = unphred[gl[3 * l + condAllele]];
+			const float b = unphred[gl[3 * l + condAllele + 1]];
+			const float inv = 1.0f / (a + b);
+			float h0 = a * inv;
+			float h1 = b * inv;
+			if (h0 < min_gl) { h0 = min_gl; h1 = one_minus_min; }
+			else if (h1 < min_gl) { h0 = one_minus_min; h1 = min_gl; }
+			hl[2 * l + 0] = h0;
+			hl[2 * l + 1] = h1;
 		}
 	}
 }
 
-void genotype::sampleHaplotypeH0(const std::vector < float > & HP0) {
-	for (int l = 0 ; l < n_variants ; l ++) H0[l] = (rng.getFloat() > HP0[2*l]);
+void genotype::sampleHaplotypeH0(const std::vector < float > & HP0, fast_local_rng * local_rng) {
+	if (local_rng) {
+		for (int l = 0 ; l < n_variants ; l ++) H0[l] = (local_rng->getFloat() > HP0[2*l]);
+	} else {
+		for (int l = 0 ; l < n_variants ; l ++) H0[l] = (rng.getFloat() > HP0[2*l]);
+	}
 }
 
 //Assumes diploid, HP1 exists.
-void genotype::sampleHaplotypeH1(const std::vector < float > & HP1) {
-	for (int l = 0 ; l < n_variants ; l ++) H1[l] = (rng.getFloat() > HP1[2*l]);
+void genotype::sampleHaplotypeH1(const std::vector < float > & HP1, fast_local_rng * local_rng) {
+	if (local_rng) {
+		for (int l = 0 ; l < n_variants ; l ++) H1[l] = (local_rng->getFloat() > HP1[2*l]);
+	} else {
+		for (int l = 0 ; l < n_variants ; l ++) H1[l] = (rng.getFloat() > HP1[2*l]);
+	}
 }
 
 void genotype::storeGenotypePosteriorsAndHaplotypes(const std::vector < float > & HP0)

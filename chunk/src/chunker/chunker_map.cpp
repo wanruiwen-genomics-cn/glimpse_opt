@@ -7,13 +7,40 @@ std::vector < long int > chunker::getByPos (const long int pos, const std::multi
 	return vecS;
 }
 
-long int chunker::setCentiMorgan(const std::vector < long int > & pos_bp, const std::vector < double > & pos_cM, const std::multimap < long int, long int >& map_positions, std::vector<float>& positions_cm) {
+long int chunker::setCentiMorgan(const std::vector < long int > & pos_bp, const std::vector < double > & pos_cM, const std::vector<long int>& positions_mb, std::vector<float>& positions_cm) {
+	// P5: sorted two-pointer merge replacing 5.33M-node std::multimap equal_range lookups.
 	long int cpt = 0;
-	for (long int l = 0 ; l < pos_cM.size() ; l ++) {
-		std::vector  < long int > vecS = getByPos(pos_bp[l], map_positions);
-		for (long int si = 0 ; si < vecS.size() ; si ++) {
-			positions_cm[vecS[si]] = pos_cM[l];
-			cpt++;
+	const size_t n_var = positions_mb.size();
+	const size_t n_map = pos_cM.size();
+	if (n_var == 0 || n_map == 0) return 0;
+
+	bool both_sorted = std::is_sorted(positions_mb.begin(), positions_mb.end()) &&
+	                   std::is_sorted(pos_bp.begin(), pos_bp.end());
+	if (both_sorted) {
+		size_t j = 0;
+		for (size_t l = 0; l < n_map; ++l) {
+			const long int target = pos_bp[l];
+			while (j < n_var && positions_mb[j] < target) ++j;
+			size_t k = j;
+			while (k < n_var && positions_mb[k] == target) {
+				positions_cm[k] = pos_cM[l];
+				++cpt;
+				++k;
+			}
+			// Keep j at start of this pos in case pos_bp has duplicate entries.
+		}
+	} else {
+		std::vector<std::pair<long int, size_t>> sorted_pos(n_var);
+		for (size_t i = 0; i < n_var; ++i) sorted_pos[i] = {positions_mb[i], i};
+		std::sort(sorted_pos.begin(), sorted_pos.end());
+		for (size_t l = 0; l < n_map; ++l) {
+			const long int target = pos_bp[l];
+			auto it = std::lower_bound(sorted_pos.begin(), sorted_pos.end(), std::make_pair(target, (size_t)0));
+			while (it != sorted_pos.end() && it->first == target) {
+				positions_cm[it->second] = pos_cM[l];
+				++cpt;
+				++it;
+			}
 		}
 	}
 	return cpt;
@@ -72,7 +99,7 @@ void chunker::setGeneticMap(const gmap_reader & readerGM, const std::multimap < 
 	tac.clock();
 	if (positions_mb.size() == 0) vrb.error("No variant found in region.");
 	positions_cm = std::vector<float>(positions_mb.size(), -1);
-	long int n_set = setCentiMorgan(readerGM.pos_bp, readerGM.pos_cm, map_positions, positions_cm);
+	long int n_set = setCentiMorgan(readerGM.pos_bp, readerGM.pos_cm, positions_mb, positions_cm);
 	long int n_interpolated = interpolateCentiMorgan(readerGM.pos_bp, readerGM.pos_cm, map_positions, positions_mb, positions_cm);
 	vrb.bullet("Map cM long interpolation : [s=" + stb.str(n_set) + " / i=" + stb.str(n_interpolated) + "] (" + stb.str(tac.rel_time()*1.0/1000, 2) + "s)");
 }

@@ -27,6 +27,7 @@
 #define _HAPLOTYPE_SET_H
 
 #include <utils/otools.h>
+#include <functional>
 #include <utils/checksum_utils.h>
 
 #include <containers/bitmatrix.h>
@@ -94,11 +95,16 @@ public:
 	int counter_rare_restarts;
 
 	std::vector<std::vector<std::vector<int>>> pbwt_states;
-	std::vector<std::set<int>> init_states;
+	std::vector<int> init_states_flat;
+	std::vector<size_t> init_states_off;
 	std::vector<std::vector<int>> list_states;
 
 	std::vector<unsigned char> tar_hap;
 	std::map<int, int> rare_idx_to_id;
+	// P5/P8: compact uint16_t PBWT arrays (25.6 KB total for 6,398 haps -> fits in 48 KB L1d)
+	std::vector<uint16_t> pbwt_array_A16;
+	std::vector<uint16_t> pbwt_array_B16;
+	bool use_pbwt16;
 
 /*
 	std::vector< ref_haplotype_map > ref_hashmap;
@@ -129,7 +135,9 @@ public:
 	//ROUTINES
 	void initializeAndAllocate(unsigned int, unsigned int, unsigned int, unsigned int);
 	void initRareTar(const genotype_set & G, const variant_map& M);
+	void initRareTarParallel(const genotype_set & G, const variant_map& M, const std::function<void(const std::function<void(int)>&)> & run_par, int nthreads);
 	void updateHaplotypes(const genotype_set &);
+	void updateHaplotypesParallel(const genotype_set & G, const std::function<void(const std::function<void(int)>&)> & run_par, int nthreads);
 	void transposeRareRef();
 	void transposeRareTar();
 
@@ -141,12 +149,20 @@ public:
 	//PBWT ROUTINES
 	void allocatePBWT(const int _pbwt_depth, const float _pbwt_modulo_cm, const variant_map & V, const genotype_set & G, const int _Kinit, const int _Kpbwt);
 	void matchHapsFromCompressedPBWTSmall(const variant_map & V, const bool main_iteration);
+	template <typename PbwtIdxT>
+	void matchHapsFromCompressedPBWTSmallParallelImpl(const variant_map & V, const bool main_iteration, const std::function<void(const std::function<void(int)>&)> & run_par, int nthreads);
+	void matchHapsFromCompressedPBWTSmallParallel(const variant_map & V, const bool main_iteration, const std::function<void(const std::function<void(int)>&)> & run_par, int nthreads);
 	void init_common(const int k, const int l, const int ref_rac_l_com);
 	void init_rare(const variant_map & M,const int k, const int l);
 	void read_full_pbwt_av(const unsigned char*& pY, const int ref_rac_l);
 	void read_small_pbwt_av(const unsigned char*& pY, const int ref_rac_l, const bool update_v);
 	void selectK(const int htr, const int k, const int ref_rac_l, const std::vector < int >& pbwt_array, const int k0, const unsigned char a);
+	void selectK16(const int htr, const int k, const int ref_rac_l, const std::vector < uint16_t >& pbwt_array, const int k0, const unsigned char a);
 	void selectKrare(const int htr, const int k, const int ref_rac_l, const std::vector < int >& pbwt_array, const int k0, const unsigned char a);
+	void read_full_pbwt_av16(const unsigned char*& pY, const int ref_rac_l);
+	void init_common16(const int k, const int l, const int prev_ref_rac_l_com);
+	void init_rare16(const variant_map & M, const int k, const int l);
+	void select_common_pd_fg16(const int k, const int l_hq, const int l_all, const int ref_rac_l, const int prev_ref_rac_l);
 	void select_common_pd_fg(const int k, const int l_hq, const int l_all, const int ref_rac_l, const int prev_ref_rac_l);
 	void select_rare_pd_fg(const int k, const int ref_rac_l);
 

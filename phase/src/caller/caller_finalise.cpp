@@ -31,6 +31,7 @@ void caller::write_files_and_finalise() {
 	vrb.title("Finalization:");
 
 	//step0: multi-threading
+	shutdown_thread_pool();
 	if (options["threads"].as < int > () > 1) pthread_mutex_destroy(&mutex_workers);
 
 	std::string out_file = options["output"].as < std::string > ();

@@ -52,6 +52,8 @@ public:
 	//IO
 	void set_ploidy_ref(const int ngt_ref, const int* gt_arr_ref, const int ngt_arr_ref);
 	void readRefPanel(std::string fref,int nthreads);
+	bool readRefPanelFastBGZF(const std::string & fref, int nthreads);
+	bool readRefPanelFastBCF(const std::string & fref, int nthreads);
 	void initReader(bcf_srs_t * sr, const std::string fref, int nthreads);
 	void scanGenotypesCommon(bcf_srs_t * sr, const std::string fref, int ref_sr_n);
 	void parseRefGenotypes(bcf_srs_t * sr, const std::string fref);

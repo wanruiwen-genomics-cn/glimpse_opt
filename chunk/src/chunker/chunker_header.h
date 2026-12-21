@@ -159,7 +159,7 @@ public:
 	std::vector < long int > getByPos(const long int, const std::multimap < long int, long int >& map_positions);
 	void setGeneticMap(const gmap_reader&, const std::multimap < long int, long int >&, const std::vector<long int>& positions_mb, std::vector<float>& positions_cm);
 	void setGeneticMap(const std::multimap < long int, long int >&, const std::vector<long int>& positions_mb, std::vector<float>& positions_cm);
-	long int setCentiMorgan(const std::vector < long int > & pos_bp, const std::vector < double > & pos_cM, const std::multimap < long int, long int >& map_positions, std::vector<float> & positions_cm);
+	long int setCentiMorgan(const std::vector < long int > & pos_bp, const std::vector < double > & pos_cM, const std::vector<long int>& positions_mb, std::vector<float> & positions_cm);
 	long int interpolateCentiMorgan(const std::vector < long int > & pos_bp, const std::vector < double > & pos_cM, const std::multimap < long int, long int >&, const std::vector<long int> & positions_mb, std::vector<float>& positions_cm);
 	unsigned long int length() const;
 	double lengthcM() const;

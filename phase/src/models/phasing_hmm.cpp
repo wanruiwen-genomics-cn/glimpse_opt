@@ -26,7 +26,7 @@
 #include <models/phasing_hmm.h>
 
 phasing_hmm::phasing_hmm(conditioning_set * _C) :
-	n_segs(0),n_miss(0),curr_idx_locus(0),curr_abs_locus(0),curr_rel_locus(0),curr_segment_index(0),curr_segment_locus(0),curr_missing_locus(0),probSumT(0), sumHProbs(0), sumDProbs(0),
+	n_segs(0),n_miss(0),pad_states(0),use_nt_store(false),curr_idx_locus(0),curr_abs_locus(0),curr_rel_locus(0),curr_segment_index(0),curr_segment_locus(0),curr_missing_locus(0),probSumT(0),lazy_alpha(1.0),lazy_beta(HAP_NUMBER, 0.0f),lazy_active(false), sumHProbs(0), sumDProbs(0),
 	nt(0.0f), yt(0.0f)
 
 {
@@ -115,23 +115,33 @@ void phasing_hmm::reallocate(const std::vector < bool > & H0, const std::vector 
 	n_segs = segments.size();
 	dip_sampled = std::vector < int > (n_segs, -1);
 
-	//REALLOCATE MEMORY
-	prob.resize(C->n_states * HAP_NUMBER);
+	//REALLOCATE MEMORY (P8/P10: pad_states aligned to 4 states = 32 floats = 64B bf16 row)
+	pad_states = (C->n_states + 3u) & ~3u;
+	const size_t stride = (size_t)pad_states * HAP_NUMBER;
+	prob.resize(stride);
 	probSumH.resize(HAP_NUMBER);
-	probSumK.resize(C->n_states);
+	probSumK.resize(pad_states);
 
-	//phasingProb = std::vector < aligned_vector32 < float >  > (n_segs, aligned_vector32 < float >  (C->n_states * HAP_NUMBER, 0.0f));
-	resize_discarding_contents(phasingProb, (size_t)n_segs*C->n_states * HAP_NUMBER);
-	//phasingProbSum = std::vector < aligned_vector32 < float >  > (n_segs, aligned_vector32 < float >  (HAP_NUMBER, 0.0f));
-	phasingProbSum.resize(n_segs*HAP_NUMBER);
+	resize_discarding_contents(phasingProb, (size_t)n_segs * stride);
+	phasingProbSum.resize(n_segs * HAP_NUMBER);
 	phasingProbSumSum.resize(n_segs);
 
-	//imputeProb = std::vector < aligned_vector32 < float >  > (n_miss, aligned_vector32 < float >  (C->n_states * HAP_NUMBER, 0.0f));
-	resize_discarding_contents(imputeProb, (size_t)n_miss*C->n_states * HAP_NUMBER);
-	//imputeProbSum = std::vector < aligned_vector32 < float >  > (n_miss, aligned_vector32 < float >  (HAP_NUMBER, 0.0f));
+	resize_discarding_contents(imputeProb, (size_t)n_miss * stride);
 	imputeProbSum.resize(n_miss * HAP_NUMBER);
 	imputeProbSumSum.resize(n_miss);
 	imputeProbOf1s.resize(n_miss * HAP_NUMBER);
+
+	// Use non-temporal stores when bfloat16 buffers exceed L2 working set (>1 MB) to avoid RFO & cache thrashing
+	use_nt_store = ((size_t)(n_segs + n_miss) * stride * sizeof(uint16_t)) > (1UL << 20);
+
+	//PRECOMPUTE TRANSITIONS ONCE (P6: reuse C->t when adjacent polymorphic sites, avoid 3x expm1)
+	const size_t n_var = VAR_TYP.size();
+	VAR_YT.resize(n_var);
+	for (size_t l = 0; l + 1 < n_var; ++l) {
+		if (VAR_REL[l + 1] == VAR_REL[l] + 1) VAR_YT[l] = C->t[VAR_REL[l]];
+		else VAR_YT[l] = C->getTransition(VAR_ABS[l], VAR_ABS[l + 1]);
+	}
+	if (n_var > 0) VAR_YT[n_var - 1] = 0.0f;
 
 	//phasingProb, phasingProbSum, imputeProb and imputeProbSum are fully overwritten
 	//by std::copy from prob/probSumH inside backward() before forward()/IMPUTE_FLAT_HET()
@@ -139,7 +149,7 @@ void phasing_hmm::reallocate(const std::vector < bool > & H0, const std::vector 
 	//memset/memmove cost in profiling.
 }
 
-void phasing_hmm::forward()
+void phasing_hmm::forward(fast_local_rng * local_rng)
 {
 	curr_segment_index = 0;
 	curr_segment_locus = 0;
@@ -149,8 +159,7 @@ void phasing_hmm::forward()
 		curr_abs_locus = VAR_ABS[curr_idx_locus];
 		curr_rel_locus = VAR_REL[curr_idx_locus];
 
-		yt = 0.0f;
-		if (curr_idx_locus) yt = C->getTransition(VAR_ABS[curr_idx_locus-1], VAR_ABS[curr_idx_locus]);
+		yt = curr_idx_locus ? VAR_YT[curr_idx_locus - 1] : 0.0f;
 		nt = 1.0f - yt;
 
 		if (VAR_TYP[curr_idx_locus] >= VAR_PEAK_HET) {
@@ -172,7 +181,7 @@ void phasing_hmm::forward()
 		//PHASE COMMON HETS
 		if ((curr_segment_locus == (segments[curr_segment_index]-1)) && (curr_idx_locus != (VAR_TYP.size()-1))) {
 			const bool ret1 = TRANS_HAP(); assert(!ret1);
-			const bool ret2 = SAMPLE_DIP(); assert(!ret2);
+			const bool ret2 = SAMPLE_DIP(local_rng); assert(!ret2);
 		}
 
 		//PHASE RARE HETS
@@ -199,8 +208,7 @@ void phasing_hmm::backward() {
 		curr_abs_locus = VAR_ABS[curr_idx_locus];
 		curr_rel_locus = VAR_REL[curr_idx_locus];
 
-		yt = 0.0f;
-		if (curr_idx_locus < (VAR_TYP.size()-1)) yt = C->getTransition(VAR_ABS[curr_idx_locus], VAR_ABS[curr_idx_locus+1]);
+		yt = (curr_idx_locus < (int)(VAR_TYP.size()-1)) ? VAR_YT[curr_idx_locus] : 0.0f;
 		nt = 1.0f - yt;
 
 		if (VAR_TYP[curr_idx_locus] >= VAR_PEAK_HET) {
@@ -217,21 +225,18 @@ void phasing_hmm::backward() {
 			else COLLAPSE_FLAT_HET();
 		} else vrb.error("Unknown variant type in phasing backward pass at variant " + stb.str(curr_idx_locus));
 
+		const size_t stride = (size_t)pad_states * HAP_NUMBER;
 		if (curr_segment_locus == 0) {
 			SUMK();
-			//phasingProb[curr_segment_index] = prob;
-			std::copy(prob.begin(), prob.end(), phasingProb.begin()+(size_t)curr_segment_index*C->n_states*HAP_NUMBER);
-			//phasingProbSum[curr_segment_index] = probSumH;
-			std::copy(probSumH.begin(), probSumH.end(), phasingProbSum.begin()+curr_segment_index*HAP_NUMBER);
+			store_prob_bf16(&phasingProb[(size_t)curr_segment_index * stride]);
+			std::copy(probSumH.begin(), probSumH.end(), phasingProbSum.begin() + curr_segment_index * HAP_NUMBER);
 			phasingProbSumSum[curr_segment_index] = probSumT;
 		}
 
 		//STORE PROBS FOR PHASING RARE HETS
 		if (VAR_TYP[curr_idx_locus] == VAR_FLAT_HET) {
-			//imputeProb[curr_missing_locus] = prob;
-			std::copy(prob.begin(), prob.end(), imputeProb.begin()+(size_t)curr_missing_locus*C->n_states*HAP_NUMBER);
-			//imputeProbSum[curr_missing_locus] = probSumH;
-			std::copy(probSumH.begin(), probSumH.end(), imputeProbSum.begin()+curr_missing_locus*HAP_NUMBER);
+			store_prob_bf16(&imputeProb[(size_t)curr_missing_locus * stride]);
+			std::copy(probSumH.begin(), probSumH.end(), imputeProbSum.begin() + curr_missing_locus * HAP_NUMBER);
 			imputeProbSumSum[curr_missing_locus] = probSumT;
 			curr_missing_locus--;
 		}
@@ -242,19 +247,21 @@ void phasing_hmm::backward() {
 			curr_segment_locus = segments[curr_segment_index] - 1;
 		}
 	}
+#if defined(__AVX512F__) && defined(__AVX512BF16__)
+	if (use_nt_store) _mm_sfence();
+#endif
 }
 
-void phasing_hmm::rephaseHaplotypes(std::vector < bool > & H0, std::vector < bool > & H1, std::vector < bool > & flat) {
+void phasing_hmm::rephaseHaplotypes(std::vector < bool > & H0, std::vector < bool > & H1, std::vector < bool > & flat, fast_local_rng * local_rng) {
 	reallocate(H0, H1, flat);
 	backward();
 	sumDProbs = 0.0f;
 	for (int d = 0 ; d < HAP_NUMBER ; d ++) {
-		//DProbs[d] = (phasingProbSum[0][d] / phasingProbSumSum[0]) * (phasingProbSum[0][HAP_NUMBER - d - 1] / phasingProbSumSum[0]);
 		DProbs[d] = (phasingProbSum[d] / phasingProbSumSum[0]) * (phasingProbSum[HAP_NUMBER - d - 1] / phasingProbSumSum[0]);
 		sumDProbs += DProbs[d];
 	}
-	dip_sampled[0] = rng.sample(DProbs, sumDProbs);
-	forward();
+	dip_sampled[0] = local_rng ? local_rng->sample(DProbs, sumDProbs) : rng.sample(DProbs, sumDProbs);
+	forward(local_rng);
 	curr_segment_index = 0;
 	curr_segment_locus = 0;
 	curr_missing_locus = 0;
@@ -279,7 +286,8 @@ void phasing_hmm::rephaseHaplotypes(std::vector < bool > & H0, std::vector < boo
 			p01 = std::clamp(p01/sum, 0.0f,1.0f);
 			p10 = std::clamp(p10/sum, 0.0f,1.0f);
 			sum = p01+p10;
-			const bool rf = (rng.getFloat()*sum) < p01;
+			const float u = local_rng ? local_rng->getFloat() : (float)rng.getFloat();
+			const bool rf = (u * sum) < p01;
 			// if rf == true then h0 carries 0, h1 carries 1. rf sampled with prob p01
 			H0[VAR_ABS[curr_idx_locus]] = !rf;
 			H1[VAR_ABS[curr_idx_locus]] = rf;
@@ -295,7 +303,7 @@ void phasing_hmm::rephaseHaplotypes(std::vector < bool > & H0, std::vector < boo
 	for (int l = 0 ; l < C->monomorphic_sites.size() ; l ++) {
 		if (H0[C->monomorphic_sites[l]] != H1[C->monomorphic_sites[l]])
 		{
-			const bool rf = rng.getFloat(0.0f,1.0f) < 0.5f;
+			const bool rf = local_rng ? (local_rng->getFloat() < 0.5f) : (rng.getFloat(0.0f,1.0f) < 0.5f);
 			H0[C->monomorphic_sites[l]] = rf;
 			H1[C->monomorphic_sites[l]] = !rf;
 		}

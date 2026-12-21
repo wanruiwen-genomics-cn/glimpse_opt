@@ -107,8 +107,8 @@ public:
 
 	//PROB METHODS
 	void initHaplotypeLikelihoods(std::vector < float > &,const float min_gl);
-	void sampleHaplotypeH0(const std::vector < float > &);
-	void sampleHaplotypeH1(const std::vector < float > &);
+	void sampleHaplotypeH0(const std::vector < float > &, fast_local_rng * local_rng = nullptr);
+	void sampleHaplotypeH1(const std::vector < float > &, fast_local_rng * local_rng = nullptr);
 	void makeHaplotypeLikelihoods(std::vector < float > &, bool,const float min_gl) const;
 	void storeGenotypePosteriorsAndHaplotypes(const std::vector < float > &);
 	void storeGenotypePosteriorsAndHaplotypes(const std::vector < float > &, const std::vector < float > &);

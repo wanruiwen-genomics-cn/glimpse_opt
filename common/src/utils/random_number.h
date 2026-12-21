@@ -124,5 +124,46 @@ public:
 	}
 };
 
+// Thread-local deterministic PRNG (xoshiro256+ seeded via splitmix64) for parallel
+// sampling: eliminates unlocked global mt19937 data race & cross-socket cache bouncing,
+// and ensures identical results regardless of thread count or work-stealing schedule.
+class fast_local_rng {
+	uint64_t s[4];
+	static inline uint64_t rotl(const uint64_t x, int k) { return (x << k) | (x >> (64 - k)); }
+	static inline uint64_t splitmix64(uint64_t & x) {
+		uint64_t z = (x += 0x9e3779b97f4a7c15ULL);
+		z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+		z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+		return z ^ (z >> 31);
+	}
+public:
+	fast_local_rng(uint64_t seed_val = 15052011ULL) { seed(seed_val); }
+	inline void seed(uint64_t seed_val) {
+		s[0] = splitmix64(seed_val);
+		s[1] = splitmix64(seed_val);
+		s[2] = splitmix64(seed_val);
+		s[3] = splitmix64(seed_val);
+	}
+	inline uint64_t next_u64() {
+		const uint64_t result = s[0] + s[3];
+		const uint64_t t = s[1] << 17;
+		s[2] ^= s[0]; s[3] ^= s[1]; s[1] ^= s[2]; s[0] ^= s[3];
+		s[2] ^= t; s[3] = rotl(s[3], 45);
+		return result;
+	}
+	inline float getFloat() {
+		return (float)(next_u64() >> 40) * (1.0f / 16777216.0f);
+	}
+	inline int sample(const std::vector<float> & vec, float sum) {
+		float csum = vec[0];
+		const float u = getFloat() * sum;
+		for (size_t i = 0; i + 1 < vec.size(); ++i) {
+			if (u <= csum) return (int)i;
+			csum += vec[i + 1];
+		}
+		return (int)vec.size() - 1;
+	}
+};
+
 #endif
 

@@ -26,6 +26,10 @@
 #include <io/genotype_reader.h>
 #include <io/retry_io.h>
 #include <thread>
+#include <atomic>
+#include <mutex>
+#include <condition_variable>
+#include <functional>
 #include <chrono>
 #include <cstring>
 #include <cerrno>
@@ -324,34 +328,325 @@ void genotype_reader::scanGenotypes(bcf_srs_t * sr) {
 }
 void genotype_reader::readTarGenotypes(std::string fmain, int nthreads)
 {
-	//Retries are not implemented in hfile_libcurl (used when streaming from a cloud
-	//location), so we retry transient read failures here. The target file is read in two
-	//streaming passes - scan (sample names + the per-site list) then parse (fill the
-	//genotype set by site index) - and BOTH are wrapped in a single retry: htslib does not
-	//reliably set errnum on a mid-stream read failure (open_failed==0, errnum zero-init), so
-	//a transient glitch can silently truncate the scan and only show up as a scan/parse
-	//site-count mismatch in the parse pass. Retrying the pair re-runs the scan from a clean
-	//vec_pos_tar, so a one-off glitch is recovered instead of aborting the run.
-	vrb.bullet("Reading target GLs from [" + fmain + "] via retry-enabled streaming path (binary reference panel)");
-	std::vector<variant*> vec_pos_tar;
+	// Single-pass streaming read (P1: eliminates 2x BCF decompression & header reopen)
+	// + Wave 7: parallel batched BCF_UN_FMT decode & sample-partitioned GL/flat scatter
+	// while preserving retry_with_backoff for transient cloud-streaming read errors.
+	vrb.bullet("Reading target GLs from [" + fmain + "] via retry-enabled single-pass streaming path (binary reference panel)");
 	bool ploidy_set = false;
+	const int io_threads = (nthreads > 8) ? std::min(nthreads, 16) : std::min(nthreads, 8);
 
-	vrb.wait("  * VCF/BCF scanning + parsing");
+	vrb.wait("  * VCF/BCF parsing");
 	tac.clock();
 	retry_with_backoff("reading target GLs [" + fmain + "]", 3, std::chrono::seconds(1), [&]() -> attempt_result {
 		std::string err;
-		const int scan_err = scanTarGenotypes(fmain, nthreads, vec_pos_tar, err);
-		if (scan_err) return { false, false, err };
+		bcf_srs_t * sr = bcf_sr_init();
+		const int open_err = openTargetReader(sr, fmain, io_threads, err);
+		if (open_err) { bcf_sr_destroy(sr); return { false, false, err }; }
 
-		//set_ploidy_tar allocates the genotype set from the panel-derived site count and the
-		//sample header - it does not depend on the scanned target sites - so it is run once
-		//after the first successful scan and reused across parse retries.
-		if (!ploidy_set) { set_ploidy_tar(); ploidy_set = true; }
+		if (!ploidy_set) {
+			M.n_tar_samples = bcf_hdr_nsamples(sr->readers[0].header);
+			M.tar_sample_names = std::vector<std::string>(M.n_tar_samples);
+			for (int i = 0; i < M.n_tar_samples; ++i)
+				M.tar_sample_names[i] = std::string(sr->readers[0].header->samples[i]);
+			set_ploidy_tar();
+			ploidy_set = true;
+		} else {
+			for (int i = 0; i < (int)G.vecG.size(); ++i) {
+				std::fill(G.vecG[i]->GL.begin(), G.vecG[i]->GL.end(), (unsigned char)0);
+				std::fill(G.vecG[i]->flat.begin(), G.vecG[i]->flat.end(), true);
+			}
+		}
 
-		const int parse_err = parseTarGenotypes(fmain, nthreads, vec_pos_tar, err);
-		if (parse_err) return { false, false, err };
+		const int max_ploidyP1 = H.max_ploidy + 1;
+		const int n_tar = (int)H.n_tar_samples;
+		const bool use_gl = inputGL;
+		const bcf_hdr_t * hdr0 = sr->readers[0].header;
+
+		if (nthreads > 1 && n_tar >= 64) {
+			// Wave 7: unpack only STR on main thread; defer FORMAT decode & scatter to worker pool
+			sr->max_unpack = BCF_UN_STR;
+			constexpr int BATCH = 32;
+			const int P = std::min(nthreads, 32);
+
+			// Persistent lightweight local worker pool for this read pass
+			std::mutex pmtx;
+			std::condition_variable pcv, pdone;
+			std::function<void(int)> ptask;
+			uint64_t pgen = 0;
+			int pactive = 0;
+			bool pstop = false;
+			std::vector<std::thread> workers;
+			workers.reserve(P - 1);
+			for (int tid = 1; tid < P; ++tid) {
+				workers.emplace_back([&, tid]() {
+					uint64_t seen = 0;
+					for (;;) {
+						std::function<void(int)> fn;
+						{
+							std::unique_lock<std::mutex> lk(pmtx);
+							pcv.wait(lk, [&]() { return pstop || pgen != seen; });
+							if (pstop) return;
+							seen = pgen;
+							fn = ptask;
+						}
+						fn(tid);
+						{
+							std::lock_guard<std::mutex> lk(pmtx);
+							if (--pactive == 0) pdone.notify_one();
+						}
+					}
+				});
+			}
+			auto run_local_par = [&](const std::function<void(int)> & fn) {
+				{
+					std::lock_guard<std::mutex> lk(pmtx);
+					ptask = fn;
+					pactive = P - 1;
+					++pgen;
+					pcv.notify_all();
+				}
+				fn(0);
+				{
+					std::unique_lock<std::mutex> lk(pmtx);
+					pdone.wait(lk, [&]() { return pactive == 0; });
+				}
+			};
+
+			std::vector<bcf1_t*> batch_rec(BATCH);
+			for (int b = 0; b < BATCH; ++b) batch_rec[b] = bcf_init1();
+			std::vector<int> batch_site(BATCH, 0);
+			std::vector<uint8_t> batch_valid(BATCH, 0);
+			std::vector<int*> batch_pl(BATCH, nullptr);
+			std::vector<int> batch_npl(BATCH, 0);
+			std::vector<float*> batch_gl(BATCH, nullptr);
+			std::vector<int> batch_ngl(BATCH, 0);
+			std::mutex err_mtx;
+			std::string val_err;
+			int nb = 0;
+
+			auto flush_batch = [&]() {
+				if (nb == 0) return;
+				// Phase 1: parallel FORMAT unpack per record
+				std::atomic<int> next_b(0);
+				run_local_par([&](int) {
+					for (;;) {
+						const int b = next_b.fetch_add(1, std::memory_order_relaxed);
+						if (b >= nb) break;
+						if (use_gl) {
+							const int ng = bcf_get_format_float(hdr0, batch_rec[b], "GL", &batch_gl[b], &batch_ngl[b]);
+							batch_valid[b] = (ng > 0 && ng / n_tar == max_ploidyP1);
+						} else {
+							const int np = bcf_get_format_int32(hdr0, batch_rec[b], "PL", &batch_pl[b], &batch_npl[b]);
+							batch_valid[b] = (np > 0 && np / n_tar == max_ploidyP1);
+						}
+					}
+				});
+
+				// Phase 2: parallel sample-partitioned scatter (32 consecutive sites per sample -> 32x fewer L3 misses)
+				run_local_par([&](int tid) {
+					const int i_beg = (int)((long long)tid * n_tar / P);
+					const int i_end = (int)((long long)(tid + 1) * n_tar / P);
+					for (int i = i_beg; i < i_end; ++i) {
+						genotype * gi = G.vecG[i];
+						const int ploidy = gi->ploidy;
+						const int stride = ploidy + 1;
+						unsigned char * gl_base = gi->GL.data();
+						std::vector<bool> & flat = gi->flat;
+						const size_t off = (size_t)i * (size_t)max_ploidyP1;
+
+						if (use_gl) {
+							for (int b = 0; b < nb; ++b) {
+								if (!batch_valid[b]) continue;
+								const float * ptr_f = batch_gl[b] + off;
+								if (bcf_float_is_missing(ptr_f[0]) || bcf_float_is_vector_end(ptr_f[0])) continue;
+								if (bcf_float_is_missing(ptr_f[1]) || bcf_float_is_vector_end(ptr_f[1])) continue;
+								if (ploidy > 1 && (bcf_float_is_missing(ptr_f[2]) || bcf_float_is_vector_end(ptr_f[2]))) continue;
+
+								const long int l0 = lroundf(-10 * ptr_f[0]);
+								const long int l1 = lroundf(-10 * ptr_f[1]);
+								const long int l2 = (ploidy > 1) ? lroundf(-10 * ptr_f[2]) : 0;
+								if (l0 < 0 || l1 < 0 || (ploidy > 1 && l2 < 0)) {
+									std::lock_guard<std::mutex> lk(err_mtx);
+									if (val_err.empty()) {
+										val_err = "Found positive value in FORMAT/GL for individual [" +
+											M.tar_sample_names[i] + "] at site [" +
+											bcf_hdr_id2name(hdr0, batch_rec[b]->rid) + ":" + std::to_string(batch_rec[b]->pos + 1) + "_" +
+											V.vec_pos[batch_site[b]]->ref + "_" + V.vec_pos[batch_site[b]]->alt + "]";
+									}
+									return;
+								}
+								const int sidx = batch_site[b];
+								unsigned char * gl = gl_base + stride * sidx;
+								gl[0] = (unsigned char)std::min(l0, 255l);
+								gl[1] = (unsigned char)std::min(l1, 255l);
+								if (ploidy > 1) gl[2] = (unsigned char)std::min(l2, 255l);
+								if (!(gl[0] == gl[1] && gl[0] == gl[ploidy])) flat[sidx] = false;
+							}
+						} else {
+							for (int b = 0; b < nb; ++b) {
+								if (!batch_valid[b]) continue;
+								const int * ptr = batch_pl[b] + off;
+								if (ptr[0] == bcf_int32_missing || ptr[0] == bcf_int32_vector_end) continue;
+								if (ptr[1] == bcf_int32_missing || ptr[1] == bcf_int32_vector_end) continue;
+								if (ploidy > 1 && (ptr[2] == bcf_int32_missing || ptr[2] == bcf_int32_vector_end)) continue;
+
+								if (ptr[0] < 0 || ptr[1] < 0 || (ploidy > 1 && ptr[2] < 0)) {
+									std::lock_guard<std::mutex> lk(err_mtx);
+									if (val_err.empty()) {
+										val_err = "Found negative value in FORMAT/PL for individual [" +
+											M.tar_sample_names[i] + "] at site [" +
+											bcf_hdr_id2name(hdr0, batch_rec[b]->rid) + ":" + stb.str(batch_rec[b]->pos + 1) + "_" +
+											V.vec_pos[batch_site[b]]->ref + "_" + V.vec_pos[batch_site[b]]->alt + "]";
+									}
+									return;
+								}
+								const int sidx = batch_site[b];
+								unsigned char * gl = gl_base + stride * sidx;
+								gl[0] = (unsigned char)std::min(ptr[0], 255);
+								gl[1] = (unsigned char)std::min(ptr[1], 255);
+								if (ploidy > 1) gl[2] = (unsigned char)std::min(ptr[2], 255);
+								if (!(gl[0] == gl[1] && gl[0] == gl[ploidy])) flat[sidx] = false;
+							}
+						}
+					}
+				});
+				nb = 0;
+			};
+
+			while (bcf_sr_next_line(sr)) {
+				if (!bcf_sr_has_line(sr, 0)) continue;
+				bcf1_t * line_main = bcf_sr_get_line(sr, 0);
+				if (line_main->n_allele != 2) continue;
+				if (bcf_get_variant_types(line_main) != VCF_SNP && !use_gl_indels) continue;
+
+				const int pos1 = (int)(line_main->pos + 1);
+				const auto range = V.map_pos.equal_range(pos1);
+				variant * matched = nullptr;
+				for (auto it = range.first; it != range.second; ++it) {
+					if (it->second->ref == line_main->d.allele[0] && it->second->alt == line_main->d.allele[1]) {
+						matched = it->second;
+						break;
+					}
+				}
+				if (!matched) continue;
+
+				bcf_copy(batch_rec[nb], line_main);
+				batch_site[nb] = matched->idx;
+				if (++nb == BATCH) {
+					flush_batch();
+					if (!val_err.empty()) break;
+				}
+			}
+			if (val_err.empty()) flush_batch();
+
+			{
+				std::lock_guard<std::mutex> lk(pmtx);
+				pstop = true;
+				pcv.notify_all();
+			}
+			for (auto & th : workers) if (th.joinable()) th.join();
+			for (int b = 0; b < BATCH; ++b) {
+				bcf_destroy1(batch_rec[b]);
+				free(batch_pl[b]);
+				free(batch_gl[b]);
+			}
+			if (!val_err.empty()) {
+				bcf_sr_destroy(sr);
+				vrb.error(val_err);
+			}
+		} else {
+			sr->max_unpack = BCF_UN_ALL;
+			int npl_main = 0, npl_arr_main = 0, *pl_arr_main = NULL;
+			int ngl_main = 0, ngl_arr_main = 0;
+			float *gl_arr_main = NULL;
+
+			while (bcf_sr_next_line(sr)) {
+				if (!bcf_sr_has_line(sr, 0)) continue;
+				bcf1_t * line_main = bcf_sr_get_line(sr, 0);
+				if (line_main->n_allele != 2) continue;
+				if (bcf_get_variant_types(line_main) != VCF_SNP && !use_gl_indels) continue;
+
+				const int pos1 = (int)(line_main->pos + 1);
+				const auto range = V.map_pos.equal_range(pos1);
+				variant * matched = nullptr;
+				for (auto it = range.first; it != range.second; ++it) {
+					if (it->second->ref == line_main->d.allele[0] && it->second->alt == line_main->d.allele[1]) {
+						matched = it->second;
+						break;
+					}
+				}
+				if (!matched) continue;
+				const int site_idx = matched->idx;
+
+				if (use_gl) {
+					ngl_main = bcf_get_format_float(hdr0, line_main, "GL", &gl_arr_main, &ngl_arr_main);
+					if (ngl_main / n_tar == max_ploidyP1) {
+						for (int i = 0; i < n_tar; ++i) {
+							const float * ptr_f = gl_arr_main + i * max_ploidyP1;
+							const int ploidy = G.vecG[i]->ploidy;
+							unsigned char * gl = G.vecG[i]->GL.data() + (ploidy + 1) * site_idx;
+
+							if (bcf_float_is_missing(ptr_f[0]) || bcf_float_is_vector_end(ptr_f[0])) continue;
+							if (bcf_float_is_missing(ptr_f[1]) || bcf_float_is_vector_end(ptr_f[1])) continue;
+							if (ploidy > 1 && (bcf_float_is_missing(ptr_f[2]) || bcf_float_is_vector_end(ptr_f[2]))) continue;
+
+							const long int l0 = lroundf(-10 * ptr_f[0]);
+							const long int l1 = lroundf(-10 * ptr_f[1]);
+							const long int l2 = (ploidy > 1) ? lroundf(-10 * ptr_f[2]) : 0;
+							if (l0 < 0 || l1 < 0 || (ploidy > 1 && l2 < 0))
+								vrb.error("Found positive value in FORMAT/GL for individual [" +
+										M.tar_sample_names[i] + "] at site [" +
+										bcf_hdr_id2name(hdr0, line_main->rid) + ":" + std::to_string(line_main->pos + 1) + "_" +
+										line_main->d.allele[0] + "_" + line_main->d.allele[1] + "]");
+
+							gl[0] = (unsigned char)std::min(l0, 255l);
+							gl[1] = (unsigned char)std::min(l1, 255l);
+							if (ploidy > 1) gl[2] = (unsigned char)std::min(l2, 255l);
+							if (!(gl[0] == gl[1] && gl[0] == gl[ploidy]))
+								G.vecG[i]->flat[site_idx] = false;
+						}
+					}
+				} else {
+					npl_main = bcf_get_format_int32(hdr0, line_main, "PL", &pl_arr_main, &npl_arr_main);
+					if (npl_main / n_tar == max_ploidyP1) {
+						for (int i = 0; i < n_tar; ++i) {
+							const int * ptr = pl_arr_main + i * max_ploidyP1;
+							const int ploidy = G.vecG[i]->ploidy;
+							unsigned char * gl = G.vecG[i]->GL.data() + (ploidy + 1) * site_idx;
+
+							if (ptr[0] == bcf_int32_missing || ptr[0] == bcf_int32_vector_end) continue;
+							if (ptr[1] == bcf_int32_missing || ptr[1] == bcf_int32_vector_end) continue;
+							if (ploidy > 1 && (ptr[2] == bcf_int32_missing || ptr[2] == bcf_int32_vector_end)) continue;
+
+							if (ptr[0] < 0 || ptr[1] < 0 || (ploidy > 1 && ptr[2] < 0))
+								vrb.error("Found negative value in FORMAT/PL for individual [" +
+										M.tar_sample_names[i] + "] at site [" +
+										bcf_hdr_id2name(hdr0, line_main->rid) + ":" + stb.str(line_main->pos + 1) + "_" +
+										line_main->d.allele[0] + "_" + line_main->d.allele[1] + "]");
+
+							gl[0] = (unsigned char)std::min(ptr[0], 255);
+							gl[1] = (unsigned char)std::min(ptr[1], 255);
+							if (ploidy > 1) gl[2] = (unsigned char)std::min(ptr[2], 255);
+							if (!(gl[0] == gl[1] && gl[0] == gl[ploidy]))
+								G.vecG[i]->flat[site_idx] = false;
+						}
+					}
+				}
+			}
+			free(pl_arr_main);
+			free(gl_arr_main);
+		}
+
+		const int saved_errno = errno;
+		const int sr_err = sr->errnum;
+		bcf_sr_destroy(sr);
+		if (sr_err) {
+			err = describe_sr_error(sr_err, saved_errno);
+			return { false, false, err };
+		}
 		return { true, false, std::string() };
 	});
+	vrb.bullet("VCF/BCF parsing done (" + stb.str(tac.rel_time()*1.0/1000, 2) + "s)");
 }
 
 int genotype_reader::scanTarGenotypes(std::string fmain, int nthreads, std::vector<variant*>& vec_pos_tar, std::string& err_out)

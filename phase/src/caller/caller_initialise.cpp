@@ -138,27 +138,33 @@ void caller::read_files_and_initialise() {
 	}
 	vrb.bullet("Region spans " + stb.str(V.length()) + " bp and " + stb.str(V.lengthcM(), 2) + " cM");
 
-	//step4
+	//step4: persistent thread pool + NUMA first-touch local worker allocation (P4 + P8 + P10)
+	// Cap worker count to n_tar_samples so small --bam-list / --bam-file batches don't waste
+	// ~170 MB/worker and ~1M minor page faults on idle threads.
+	const int n_work = std::min(nthreads, std::max(1, M.n_tar_samples));
+	init_thread_pool(n_work);
 	const int ne = options["ne"].as < int > ();
-	HP0 = std::vector < std::vector < float > > (nthreads, std::vector < float > (H.n_tot_sites * 2, 0.0));
-	if (H.max_ploidy > 1) HP1 = std::vector < std::vector < float > > (nthreads, std::vector < float > (H.n_tot_sites * 2, 0.0));
-
-	HLC = std::vector < std::vector < float > > (nthreads, std::vector < float > (H.n_tot_sites * 2));
-	HMM = std::vector < imputation_hmm * > (nthreads, nullptr);
-	if (H.max_ploidy > 1) DMM = std::vector < phasing_hmm * > (nthreads, nullptr);
-	COND = std::vector < conditioning_set * > (nthreads, nullptr);
+	HP0.resize(n_work);
+	if (H.max_ploidy > 1) HP1.resize(n_work);
+	HLC.resize(n_work);
+	HMM = std::vector < imputation_hmm * > (n_work, nullptr);
+	if (H.max_ploidy > 1) DMM = std::vector < phasing_hmm * > (n_work, nullptr);
+	COND = std::vector < conditioning_set * > (n_work, nullptr);
 	int kpbwt = std::min(options["Kpbwt"].as < int > (), (int) H.n_ref_haps);
 	int kinit = std::min(options["Kinit"].as < int > (), (int) H.n_ref_haps);
 	const float err_imp = std::clamp(options["err-imp"].as < float > (), 1e-12f, 1e-3f);
 	const float err_phase = options["err-phase"].as < float > ();
 	const bool use_list = options.count("state-list");
+	const int hmm_ckpt = options["hmm-checkpoint-block"].as < int > ();
 
-	for (int t = 0 ; t < HMM.size() ; t ++)
-	{
-		COND[t] = new conditioning_set(V,H,H.n_ref_haps,ne, kinit, kpbwt, err_imp, err_phase, use_list);
-		HMM[t] = new imputation_hmm(COND[t], options["hmm-checkpoint-block"].as < int > ());
+	run_parallel([&](int t) {
+		HP0[t].assign(H.n_tot_sites * 2, 0.0f);
+		if (H.max_ploidy > 1) HP1[t].assign(H.n_tot_sites * 2, 0.0f);
+		HLC[t].resize(H.n_tot_sites * 2);
+		COND[t] = new conditioning_set(V, H, H.n_ref_haps, ne, kinit, kpbwt, err_imp, err_phase, use_list);
+		HMM[t] = new imputation_hmm(COND[t], hmm_ckpt);
 		if (H.max_ploidy > 1) DMM[t] = new phasing_hmm(COND[t]);
-	}
+	});
 
 	//step5 PBWT
 	H.allocatePBWT(options["pbwt-depth"].as < int > (), options["pbwt-modulo-cm"].as < float > (), V, G, kinit, kpbwt);
@@ -173,6 +179,14 @@ void caller::read_files_and_initialise() {
 		V.update_checksum(crc);
 	}
 
+	// Wave 9: For large UKB-scale panels (Nrh > 32768, sparse selection < 6%), transpose HvarRef
+	// into haplotype-major 64B-aligned HvarRefT and free HvarRef (eliminates ~480x random L3 misses).
+	// For smaller panels (Nrh <= 32768, dense selection), keep site-major LSB-first HvarRef for BMI2 _pext_u64.
+	if (H.n_ref_haps > 32768) {
+		H.build_HvarRefT(nthreads);
+	} else {
+		H.HvarRef.reverseBitsPerByte();
+	}
 }
 
 bool caller::read_binary_reference_panel(const std::string& reference_filename, std::string& err_msg, bool& non_retryable)
@@ -351,7 +365,8 @@ void caller::read_BAMs()
 
 	vrb.bullet("Reading BAM files");
 
-	const int nthreads = options["threads"].as < int > ();
+	const int nthreads = std::min(options["threads"].as < int > (), std::max(1, M.n_tar_samples));
+	i_workers = 0; i_jobs = 0;
 	READER_BAM = std::vector < genotype_bam_caller * > (nthreads, nullptr);
 	for (int t = 0 ; t < nthreads ; t ++)
 		READER_BAM[t] = new genotype_bam_caller(H,G,V,M, V.input_gregion, V.input_start, V.input_stop,  options["call-model"].as <std::string> (), options.count("call-indels"));
@@ -364,8 +379,8 @@ void caller::read_BAMs()
 
 	if (nthreads > 1)
 	{
-		for (int t = 0 ; t < id_workers.size() ; t++) pthread_create( &id_workers[t] , NULL, read_BAMs_callback, static_cast<void *>(this));
-		for (int t = 0 ; t < id_workers.size() ; t++) pthread_join( id_workers[t] , NULL);
+		for (int t = 0 ; t < nthreads ; t++) pthread_create( &id_workers[t] , NULL, read_BAMs_callback, static_cast<void *>(this));
+		for (int t = 0 ; t < nthreads ; t++) pthread_join( id_workers[t] , NULL);
 	} else for (int i = 0; i < M.n_tar_samples; ++i)
 	{
 		READER_BAM[0]->call_mpileup(i);

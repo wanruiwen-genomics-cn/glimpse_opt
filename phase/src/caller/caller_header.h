@@ -37,6 +37,11 @@
 
 #include <models/phasing_hmm.h>
 #include <models/imputation_hmm.h>
+#include <thread>
+#include <mutex>
+#include <condition_variable>
+#include <atomic>
+#include <functional>
 
 class caller {
 public:
@@ -61,6 +66,20 @@ public:
 	int i_workers, i_jobs;
 	std::vector < pthread_t > id_workers;
 	pthread_mutex_t mutex_workers;
+
+	// Persistent thread pool (P4 + P8 NUMA first-touch local worker allocation)
+	int pool_nthreads;
+	std::vector < std::thread > pool_workers;
+	std::mutex pool_mtx;
+	std::condition_variable pool_cv;
+	std::condition_variable pool_done_cv;
+	std::function < void(int) > pool_task;
+	uint64_t pool_gen;
+	int pool_active;
+	bool pool_stop;
+	void init_thread_pool(int nthreads);
+	void shutdown_thread_pool();
+	void run_parallel(const std::function < void(int) > & fn);
 
 	float min_gl;
 

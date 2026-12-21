@@ -50,6 +50,7 @@ public:
 
 	std::array<int,2> nswap;
 	std::array<std::vector<bool>,2> swap_phase;
+	std::array<std::vector<int>,2> swap_indices;
 	std::vector < int > nmatch;
 	std::vector < int > nmism;
 

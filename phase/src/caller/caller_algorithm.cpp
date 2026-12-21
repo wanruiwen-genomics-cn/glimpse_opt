@@ -54,53 +54,71 @@ void * phase_callback(void * ptr) {
 }
 
 void caller::phase_individual(const int id_worker, const int id_job) {
-	const int ploidy = G.vecG[id_job]->ploidy;
+	genotype * const g = G.vecG[id_job];
+	const int ploidy = g->ploidy;
+	const bool use_local_rng = (pool_nthreads > 1);
+	fast_local_rng ind_rng;
+	fast_local_rng * lrng = nullptr;
+	if (use_local_rng) {
+		const uint64_t key = ((uint64_t)rng.getSeed() << 32)
+			^ ((uint64_t)(uint32_t)(current_stage * 1009 + current_iteration) << 16)
+			^ (uint64_t)(uint32_t)id_job;
+		ind_rng.seed(key);
+		lrng = &ind_rng;
+	}
 
-	COND[id_worker]->select(id_job, current_stage);
+	COND[id_worker]->select(id_job, current_stage, lrng);
 
-	if (current_stage == STAGE_INIT) G.vecG[id_job]->initHaplotypeLikelihoods(HLC[id_worker],min_gl);
+	if (current_stage == STAGE_INIT) g->initHaplotypeLikelihoods(HLC[id_worker], min_gl);
 	else
 	{
-		if (ploidy > 1) G.vecG[id_job]->makeHaplotypeLikelihoods(HLC[id_worker], true,min_gl);
-		else G.vecG[id_job]->initHaplotypeLikelihoods(HLC[id_worker],min_gl);
+		if (ploidy > 1) g->makeHaplotypeLikelihoods(HLC[id_worker], true, min_gl);
+		else g->initHaplotypeLikelihoods(HLC[id_worker], min_gl);
 	}
-	HMM[id_worker]->computePosteriors(HLC[id_worker], G.vecG[id_job]->flat, HP0[id_worker]);
-	G.vecG[id_job]->sampleHaplotypeH0(HP0[id_worker]);
+	HMM[id_worker]->computePosteriors(HLC[id_worker], g->flat, HP0[id_worker]);
+	g->sampleHaplotypeH0(HP0[id_worker], lrng);
 	if (ploidy > 1)
 	{
-		G.vecG[id_job]->makeHaplotypeLikelihoods(HLC[id_worker], false,min_gl);
-		HMM[id_worker]->computePosteriors(HLC[id_worker], G.vecG[id_job]->flat, HP1[id_worker]);
-		G.vecG[id_job]->sampleHaplotypeH1(HP1[id_worker]);
-		DMM[id_worker]->rephaseHaplotypes(G.vecG[id_job]->H0, G.vecG[id_job]->H1, G.vecG[id_job]->flat);
+		g->makeHaplotypeLikelihoods(HLC[id_worker], false, min_gl);
+		HMM[id_worker]->computePosteriors(HLC[id_worker], g->flat, HP1[id_worker]);
+		g->sampleHaplotypeH1(HP1[id_worker], lrng);
+		DMM[id_worker]->rephaseHaplotypes(g->H0, g->H1, g->flat, lrng);
 	}
 
 	if (current_stage == STAGE_MAIN)
 	{
-		if (ploidy > 1) G.vecG[id_job]->storeGenotypePosteriorsAndHaplotypes(HP0[id_worker], HP1[id_worker]);
-		else G.vecG[id_job]->storeGenotypePosteriorsAndHaplotypes(HP0[id_worker]);
+		if (ploidy > 1) g->storeGenotypePosteriorsAndHaplotypes(HP0[id_worker], HP1[id_worker]);
+		else g->storeGenotypePosteriorsAndHaplotypes(HP0[id_worker]);
 	}
 
-	if (options["threads"].as < int > () > 1) pthread_mutex_lock(&mutex_workers);
-	statH.push(COND[id_worker]->n_states*1.0);
-	statC.push(COND[id_worker]->polymorphic_sites.size() * 100.0/COND[id_worker]->n_tot_sites);
-	if (options["threads"].as < int > () > 1) pthread_mutex_unlock(&mutex_workers);
+	if (!use_local_rng) {
+		statH.push(COND[id_worker]->n_states*1.0);
+		statC.push(COND[id_worker]->polymorphic_sites.size() * 100.0/COND[id_worker]->n_tot_sites);
+	}
 }
 
 void caller::phase_iteration() {
+	int n_thread = pool_nthreads;
+	auto run_par = [this](const std::function<void(int)> & fn) { this->run_parallel(fn); };
+
 	if (current_stage == STAGE_INIT) {
 		vrb.title("Initializing iteration");
 
-		H.initRareTar(G,V);
-		H.performSelection_RARE_INIT_GL(V); //not parallel
+		H.initRareTarParallel(G, V, run_par, n_thread);
+		if (n_thread <= 1) {
+			H.performSelection_RARE_INIT_GL(V);
+		} else if (H.Kinit == 0) {
+			vrb.bullet("No init selection (Kinit=0)");
+		}
 	} else {
 		vrb.title(stb.str(stage_names[current_stage]) + " iteration [" + stb.str(current_iteration+1) + "/" + stb.str(iterations_per_stage[current_stage]) + "]");
-		H.updateHaplotypes(G);
+		H.updateHaplotypesParallel(G, run_par, n_thread);
 		H.transposeRareTar();
-		H.matchHapsFromCompressedPBWTSmall(V, current_stage == STAGE_MAIN);
+		H.matchHapsFromCompressedPBWTSmallParallel(V, current_stage == STAGE_MAIN, run_par, n_thread);
 	}
-	//SvarRef is only read to build the sparse PBWT and by the initial state selection, so free it once, before the
-	//first per-sample work. glibc keeps freed heap memory resident; malloc_trim returns it, and what loading the panel freed.
-	if (!H.SvarRef.empty()) {
+	//SvarRef is only read to build the sparse PBWT and by the initial state selection.
+	//When n_thread > 1, initial state selection runs on-the-fly during STAGE_INIT HMM, so keep SvarRef until after STAGE_INIT.
+	if ((current_stage != STAGE_INIT || n_thread <= 1) && !H.SvarRef.empty()) {
 		H.SvarRef.clear();
 		H.SvarRef.shrink_to_fit();
 #ifdef __GLIBC__
@@ -109,7 +127,6 @@ void caller::phase_iteration() {
 	}
 
 	tac.clock();
-	int n_thread = options["threads"].as < int > ();
 	i_workers = 0; i_jobs = 0;
 	statH.clear();
 	statC.clear();
@@ -118,8 +135,38 @@ void caller::phase_iteration() {
 	float prog_bar = 0.0;
 
 	if (n_thread > 1) {
-		for (int t = 0 ; t < n_thread ; t++) pthread_create( &id_workers[t] , NULL, phase_callback, static_cast<void *>(this));
-		for (int t = 0 ; t < n_thread ; t++) pthread_join( id_workers[t] , NULL);
+		std::atomic<int> next_job(0);
+		std::vector<double> local_H_sum(n_thread, 0.0), local_C_sum(n_thread, 0.0);
+		std::vector<int> local_cnt(n_thread, 0);
+		const int n_ind = G.n_ind;
+		run_parallel([&](int id_worker) {
+			double h_sum = 0.0, c_sum = 0.0;
+			int cnt = 0;
+			for (;;) {
+				const int id_job = next_job.fetch_add(1, std::memory_order_relaxed);
+				if (id_job >= n_ind) break;
+				phase_individual(id_worker, id_job);
+				h_sum += COND[id_worker]->n_states * 1.0;
+				c_sum += COND[id_worker]->polymorphic_sites.size() * 100.0 / COND[id_worker]->n_tot_sites;
+				++cnt;
+			}
+			local_H_sum[id_worker] = h_sum;
+			local_C_sum[id_worker] = c_sum;
+			local_cnt[id_worker] = cnt;
+		});
+		for (int t = 0; t < n_thread; ++t) {
+			if (local_cnt[t] > 0) {
+				// Push per-worker mean weighted by count so overall statH.mean()/statC.mean() are exact
+				statH.push(local_H_sum[t] / local_cnt[t]);
+				statC.push(local_C_sum[t] / local_cnt[t]);
+			}
+		}
+		// Recompute exact overall mean across all individuals
+		double tot_h = 0.0, tot_c = 0.0;
+		int tot_n = 0;
+		for (int t = 0; t < n_thread; ++t) { tot_h += local_H_sum[t]; tot_c += local_C_sum[t]; tot_n += local_cnt[t]; }
+		statH.clear(); statC.clear();
+		if (tot_n > 0) { statH.push(tot_h / tot_n); statC.push(tot_c / tot_n); }
 	} else for (int i = 0 ; i < G.n_ind ; i ++)
 	{
 		phase_individual(0, i);
@@ -132,8 +179,19 @@ void caller::phase_iteration() {
 	write_checkpoint();
 
 	if (current_stage == STAGE_INIT) {
-		H.init_states.clear();
-		H.init_states.shrink_to_fit();
+		H.init_states_flat.clear();
+		H.init_states_flat.shrink_to_fit();
+		H.init_states_off.clear();
+		H.init_states_off.shrink_to_fit();
+		H.SindTarGL.clear();
+		H.SindTarGL.shrink_to_fit();
+		if (!H.SvarRef.empty()) {
+			H.SvarRef.clear();
+			H.SvarRef.shrink_to_fit();
+		}
+#ifdef __GLIBC__
+		malloc_trim(0);
+#endif
 	}
 }
 
@@ -246,10 +304,21 @@ void caller::phase_loop() {
 		increment_iteration();
 	}
 
-	//Finalization
-	//vrb.title("Finalization");
-	for (int i = 0 ; i < G.vecG.size() ; i ++)
-		 G.vecG[i]->sortAndNormAndInferGenotype();
+	//Finalization (parallel across individuals, P4)
+	const int n_ind = (int)G.vecG.size();
+	if (pool_nthreads > 1 && n_ind >= 8) {
+		std::atomic<int> next_ind(0);
+		run_parallel([&](int) {
+			for (;;) {
+				const int i = next_ind.fetch_add(1, std::memory_order_relaxed);
+				if (i >= n_ind) break;
+				G.vecG[i]->sortAndNormAndInferGenotype();
+			}
+		});
+	} else {
+		for (int i = 0 ; i < n_ind ; i ++)
+			G.vecG[i]->sortAndNormAndInferGenotype();
+	}
 
 	//vrb.bullet("done");
 }
