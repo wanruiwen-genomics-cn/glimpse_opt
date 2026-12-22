@@ -26,13 +26,101 @@
 #include <caller/caller_header.h>
 
 #include <io/genotype_writer.h>
+#include <cstdlib>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
+
+static void free_bitmatrix(bitmatrix & bm) {
+	if (bm.bytes) {
+		std::free(bm.bytes);
+		bm.bytes = nullptr;
+	}
+	bm.n_bytes = 0;
+	bm.n_rows = 0;
+	bm.n_cols = 0;
+}
+
+template <typename Vec>
+static inline void release_vec(Vec & v) {
+	Vec().swap(v);
+}
 
 void caller::write_files_and_finalise() {
 	vrb.title("Finalization:");
 
+	// P10 stage isolation: release all compute-only state before genotype_writer allocates output buffers.
+	// writeGenotypes() / writeGenotypesBgen() only read G.vecG[i]->{name,ploidy,stored_data},
+	// H.{fploidy,max_ploidy,n_tar_haps}, and V.{chrid,vec_pos}.
+	{
+		const int n_ind = (int)G.vecG.size();
+		const int n_pbwt = (int)H.pbwt_states.size();
+		const int n_work = std::max(1, pool_nthreads);
+		run_parallel([&](int tid) {
+			const int i_beg = (int)((long long)tid * n_ind / n_work);
+			const int i_end = (int)((long long)(tid + 1) * n_ind / n_work);
+			for (int i = i_beg; i < i_end; ++i) {
+				genotype * gi = G.vecG[i];
+				release_vec(gi->GL);
+				release_vec(gi->flat);
+				release_vec(gi->H0);
+				release_vec(gi->H1);
+			}
+			if (n_pbwt == n_ind) {
+				for (int i = i_beg; i < i_end; ++i) release_vec(H.pbwt_states[i]);
+			}
+		});
+		for (auto * p : HMM) delete p;
+		HMM.clear();
+		for (auto * p : DMM) delete p;
+		DMM.clear();
+		for (auto * p : COND) delete p;
+		COND.clear();
+		release_vec(HP0);
+		release_vec(HP1);
+		release_vec(HLC);
+		free_bitmatrix(H.HvarRef);
+		free_bitmatrix(H.HvarTar);
+		release_vec(H.HvarRefT);
+		release_vec(H.ShapRef);
+		release_vec(H.SvarRef);
+		release_vec(H.ShapTar);
+		release_vec(H.SvarTar);
+		release_vec(H.SindTarGL);
+		release_vec(H.Ypacked);
+		release_vec(H.A_small_idx);
+		release_vec(H.pbwt_states);
+		release_vec(H.pbwt_array_A);
+		release_vec(H.pbwt_array_B);
+		release_vec(H.pbwt_array_A16);
+		release_vec(H.pbwt_array_B16);
+		release_vec(H.pbwt_col_bits);
+		release_vec(H.pbwt_col_prefix);
+		release_vec(H.pbwt_small_A);
+		release_vec(H.pbwt_small_B);
+		release_vec(H.pbwt_small_V);
+		release_vec(H.pbwt_index);
+		release_vec(H.pbwt_small_index);
+		release_vec(H.f_k);
+		release_vec(H.g_k);
+		release_vec(H.f_k_small);
+		release_vec(H.g_k_small);
+		release_vec(H.last_reset);
+		release_vec(H.last_rare);
+		release_vec(H.tar_hap);
+		release_vec(H.pbwt_stored);
+		release_vec(H.pbwt_grp);
+		release_vec(H.init_states_flat);
+		release_vec(H.init_states_off);
+		release_vec(H.list_states);
+	}
+
 	//step0: multi-threading
 	shutdown_thread_pool();
 	if (options["threads"].as < int > () > 1) pthread_mutex_destroy(&mutex_workers);
+#ifdef __GLIBC__
+	malloc_trim(0);
+#endif
 
 	std::string out_file = options["output"].as < std::string > ();
 	//step1: writing best guess haplotypes in VCF/BCF file
