@@ -66,6 +66,7 @@ static inline uint64_t load_mask64(const unsigned char * __restrict__ hrow, cons
 	std::memcpy(&raw, hrow + byte_idx, 8);
 	return raw;
 }
+#endif
 
 static inline void pack_fp32_to_bf16(const float * __restrict__ src, uint16_t * __restrict__ dst, const unsigned int modK)
 {
@@ -100,7 +101,6 @@ static inline void unpack_bf16_to_fp32(const uint16_t * __restrict__ src, float 
 		std::memcpy(&dst[k], &u, 4);
 	}
 }
-#endif
 
 static inline float dot_prod(const float * __restrict__ x, const float * __restrict__ y, const unsigned int nstates)
 {
@@ -121,6 +121,18 @@ static inline float dot_prod(const float * __restrict__ x, const float * __restr
 #endif
 	for (; k < nstates; ++k) s += x[k] * y[k];
 	return s;
+}
+
+const char * imputation_hmm::simd_mode() {
+#if defined(__AVX512F__) && defined(__AVX512BF16__) && defined(__AVX512VL__)
+	return "AVX-512 BF16";
+#elif defined(__AVX512F__) && defined(__AVX512VL__)
+	return "AVX-512";
+#elif defined(__AVX2__)
+	return "AVX2";
+#else
+	return "Scalar";
+#endif
 }
 
 imputation_hmm::imputation_hmm(conditioning_set * _C, const unsigned int _checkpoint_block) : checkpoint_block(_checkpoint_block), alpha_block(1) {

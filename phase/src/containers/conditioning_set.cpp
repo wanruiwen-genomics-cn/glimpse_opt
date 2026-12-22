@@ -309,8 +309,7 @@ void conditioning_set::compactSelection(const int ind, const int iter, fast_loca
 				const size_t out_bytes = (size_t)((cnt + 7u) >> 3);
 
 				for (unsigned int j = 0; j < cnt; ++j) {
-					__m512i line = _mm512_loadu_si512((const void *)(refT + (size_t)states[k0 + j] * refT_stride + cb));
-					_mm512_store_si512((void *)tile[j], line);
+					std::memcpy(tile[j], refT + (size_t)states[k0 + j] * refT_stride + cb, 64u);
 				}
 				if (cnt < 64u) {
 					std::memset(tile[cnt], 0, (size_t)(64u - cnt) * 64u);
@@ -331,22 +330,24 @@ void conditioning_set::compactSelection(const int ind, const int iter, fast_loca
 						col8[7][j] = (uint8_t)(q >> 56);
 					}
 					for (size_t bi = 0; bi < bn; ++bi) {
-						__m512i v = _mm512_load_si512((const void *)col8[bi]);
 						const unsigned int s_base = (unsigned int)((cb + b + bi) << 3);
 						const unsigned int s_end = std::min(s_base + 8u, n_com);
-						if (out_bytes == 8u) {
-							for (unsigned int s = s_base; s < s_end; ++s) {
-								const uint64_t w64 = (uint64_t)_mm512_movepi8_mask(v);
-								std::memcpy(hvar_base + (size_t)clrel[s] * hvar_stride + byte_off, &w64, 8);
-								v = _mm512_add_epi8(v, v);
-							}
-						} else {
-							for (unsigned int s = s_base; s < s_end; ++s) {
-								const uint64_t w64 = (uint64_t)_mm512_movepi8_mask(v);
-								std::memcpy(hvar_base + (size_t)clrel[s] * hvar_stride + byte_off, &w64, out_bytes);
-								v = _mm512_add_epi8(v, v);
-							}
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+						__m512i v = _mm512_load_si512((const void *)col8[bi]);
+						for (unsigned int s = s_base; s < s_end; ++s) {
+							const uint64_t w64 = (uint64_t)_mm512_movepi8_mask(v);
+							std::memcpy(hvar_base + (size_t)clrel[s] * hvar_stride + byte_off, &w64, out_bytes);
+							v = _mm512_add_epi8(v, v);
 						}
+#else
+						for (unsigned int s = s_base; s < s_end; ++s) {
+							const unsigned int sh = 7u - (s - s_base);
+							uint64_t w64 = 0ULL;
+							for (unsigned int j = 0; j < 64u; ++j)
+								w64 |= (uint64_t)((col8[bi][j] >> sh) & 1u) << j;
+							std::memcpy(hvar_base + (size_t)clrel[s] * hvar_stride + byte_off, &w64, out_bytes);
+						}
+#endif
 					}
 				}
 			}

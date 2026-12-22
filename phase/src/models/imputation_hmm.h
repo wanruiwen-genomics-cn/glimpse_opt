@@ -82,6 +82,7 @@ public:
 	void forward(std::vector < bool > &);
 	void backward(const std::vector < float > &, std::vector < bool > &, std::vector < float > &);
 	void computePosteriors(const std::vector < float > &, std::vector < bool > &, std::vector < float > &);
+	static const char * simd_mode();
 
 };
 
