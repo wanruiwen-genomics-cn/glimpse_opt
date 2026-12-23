@@ -60,6 +60,7 @@ public:
 	int n_hap;
 
 	std::vector < genotype * > vecG;			//Vector of genotypes
+	GLCodec gl_codec;							// Shared lossless 1B GL dictionary (read-only after STAGE_INIT)
 	stats_cov stats;
 
 	//CONSTRUCTOR/DESTRUCTOR

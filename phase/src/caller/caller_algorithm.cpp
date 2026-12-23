@@ -105,6 +105,61 @@ void caller::phase_iteration() {
 		vrb.title("Initializing iteration");
 
 		H.initRareTarParallel(G, V, run_par, n_thread);
+		// P5b/P10: build shared top-255 lossless GL dictionary & compress only if any sample is still dense (gl_mode==0)
+		bool need_gl_compact = false;
+		for (int i = 0; i < G.n_ind; ++i) {
+			if (G.vecG[i]->gl_mode == 0 && !G.vecG[i]->GL.empty()) { need_gl_compact = true; break; }
+		}
+		if (need_gl_compact) {
+			if (H.max_ploidy > 1 && G.n_ind > 0) {
+				std::unordered_map<uint32_t, uint64_t> freq;
+				const int n_samp = std::min(G.n_ind, 64);
+				for (int s = 0; s < n_samp; ++s) {
+					const int i = (int)((long long)s * G.n_ind / n_samp);
+					const genotype * gi = G.vecG[i];
+					if (gi->ploidy != 2 || gi->gl_mode != 0 || gi->GL.empty()) continue;
+					const unsigned char * gl = gi->GL.data();
+					for (int l = 0; l < gi->n_variants; ++l) {
+						if (!gi->flat[l]) {
+							const unsigned char * g = gl + (size_t)3 * l;
+							const uint32_t k = (uint32_t)g[0] | ((uint32_t)g[1] << 8) | ((uint32_t)g[2] << 16);
+							++freq[k];
+						}
+					}
+				}
+				std::vector<std::pair<uint64_t, uint32_t>> items;
+				items.reserve(freq.size());
+				for (const auto & kv : freq) items.emplace_back(kv.second, kv.first);
+				std::sort(items.begin(), items.end(), [](const auto & a, const auto & b) {
+					return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+				});
+				const int n_ent = (int)std::min<size_t>(255, items.size());
+				G.gl_codec = GLCodec();
+				G.gl_codec.n_entries = n_ent;
+				for (int idx = 0; idx < n_ent; ++idx) {
+					const uint32_t k = items[idx].second;
+					const unsigned char g0 = (unsigned char)(k & 0xFFu);
+					const unsigned char g1 = (unsigned char)((k >> 8) & 0xFFu);
+					const unsigned char g2 = (unsigned char)((k >> 16) & 0xFFu);
+					G.gl_codec.tbl[idx][0] = g0;
+					G.gl_codec.tbl[idx][1] = g1;
+					G.gl_codec.tbl[idx][2] = g2;
+					uint32_t slot = GLCodec::hash3(g0, g1, g2) & 4095u;
+					while (G.gl_codec.lut[slot] != 0xFFFFu) slot = (slot + 1u) & 4095u;
+					G.gl_codec.lut[slot] = (uint16_t)idx;
+				}
+			}
+			run_par([&](int tid) {
+				const int n_ind = G.n_ind;
+				const int i_beg = (int)((long long)tid * n_ind / n_thread);
+				const int i_end = (int)((long long)(tid + 1) * n_ind / n_thread);
+				const GLCodec * codec = (G.gl_codec.n_entries > 0) ? &G.gl_codec : nullptr;
+				for (int i = i_beg; i < i_end; ++i) G.vecG[i]->compactGL(codec);
+			});
+#ifdef __GLIBC__
+			malloc_trim(0);
+#endif
+		}
 		if (n_thread <= 1) {
 			H.performSelection_RARE_INIT_GL(V);
 		} else if (H.Kinit == 0) {

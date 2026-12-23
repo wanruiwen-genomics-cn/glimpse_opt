@@ -33,6 +33,11 @@
 #include <chrono>
 #include <cstring>
 #include <cerrno>
+#include <unordered_map>
+#include <numeric>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 
 std::map<std::string, int> mapPloidy = {
 		{"1",1},
@@ -348,11 +353,16 @@ void genotype_reader::readTarGenotypes(std::string fmain, int nthreads)
 			M.tar_sample_names = std::vector<std::string>(M.n_tar_samples);
 			for (int i = 0; i < M.n_tar_samples; ++i)
 				M.tar_sample_names[i] = std::string(sr->readers[0].header->samples[i]);
-			set_ploidy_tar();
+			set_ploidy_tar(nthreads > 1 && M.n_tar_samples >= 64);
 			ploidy_set = true;
 		} else {
 			for (int i = 0; i < (int)G.vecG.size(); ++i) {
-				std::fill(G.vecG[i]->GL.begin(), G.vecG[i]->GL.end(), (unsigned char)0);
+				if (G.vecG[i]->gl_mode == 0) {
+					std::fill(G.vecG[i]->GL.begin(), G.vecG[i]->GL.end(), (unsigned char)0);
+				} else {
+					G.vecG[i]->GL.clear();
+					G.vecG[i]->GL_esc.clear();
+				}
 				std::fill(G.vecG[i]->flat.begin(), G.vecG[i]->flat.end(), true);
 			}
 		}
@@ -363,6 +373,63 @@ void genotype_reader::readTarGenotypes(std::string fmain, int nthreads)
 		const bcf_hdr_t * hdr0 = sr->readers[0].header;
 
 		if (nthreads > 1 && n_tar >= 64) {
+			// P5b/P10: stream-encode GL directly during BCF_UN_STR batched read (skips full 3B*N*L dense allocation!)
+			G.gl_codec = GLCodec();
+			bool codec_ready = false;
+			int max_seen_site = -1;
+			for (int i = 0; i < n_tar; ++i) {
+				genotype * gi = G.vecG[i];
+				gi->GL.clear();
+				gi->GL_esc.clear();
+				gi->gl_mode = (gi->ploidy == 2) ? 2 : 1;
+				gi->gl_codec = (gi->ploidy == 2) ? &G.gl_codec : nullptr;
+			}
+
+			// Helper: insert/replace a GL entry out-of-order (rare duplicate-pos records)
+			auto insert_or_replace_gl = [&](genotype * gi, int sidx, unsigned char g0, unsigned char g1, unsigned char g2, bool was_nonflat) {
+				const int ploidy = gi->ploidy;
+				const int stride = ploidy + 1;
+				if (gi->gl_mode == 2) {
+					const uint8_t c = gi->gl_codec->encode(g0, g1, g2);
+					size_t gpos = 0, epos = 0;
+					const auto & fl = gi->flat;
+					const auto & glv = gi->GL;
+					for (int l = 0; l < sidx; ++l) {
+						if (!fl[l]) {
+							if (glv[gpos++] == 255u) epos += 3;
+						}
+					}
+					if (was_nonflat) {
+						const uint8_t old_c = glv[gpos];
+						gi->GL[gpos] = c;
+						if (old_c == 255u && c == 255u) {
+							gi->GL_esc[epos] = g0; gi->GL_esc[epos + 1] = g1; gi->GL_esc[epos + 2] = g2;
+						} else if (old_c == 255u) {
+							gi->GL_esc.erase(gi->GL_esc.begin() + epos, gi->GL_esc.begin() + epos + 3);
+						} else if (c == 255u) {
+							const unsigned char tri[3] = {g0, g1, g2};
+							gi->GL_esc.insert(gi->GL_esc.begin() + epos, tri, tri + 3);
+						}
+					} else {
+						gi->GL.insert(gi->GL.begin() + gpos, c);
+						if (c == 255u) {
+							const unsigned char tri[3] = {g0, g1, g2};
+							gi->GL_esc.insert(gi->GL_esc.begin() + epos, tri, tri + 3);
+						}
+					}
+				} else {
+					size_t gpos = 0;
+					for (int l = 0; l < sidx; ++l) if (!gi->flat[l]) gpos += stride;
+					if (was_nonflat) {
+						gi->GL[gpos] = g0; gi->GL[gpos + 1] = g1;
+						if (ploidy > 1) gi->GL[gpos + 2] = g2;
+					} else {
+						const unsigned char vals[3] = {g0, g1, g2};
+						gi->GL.insert(gi->GL.begin() + gpos, vals, vals + stride);
+					}
+				}
+			};
+
 			// Wave 7: unpack only STR on main thread; defer FORMAT decode & scatter to worker pool
 			sr->max_unpack = BCF_UN_STR;
 			constexpr int BATCH = 32;
@@ -442,21 +509,105 @@ void genotype_reader::readTarGenotypes(std::string fmain, int nthreads)
 					}
 				});
 
-				// Phase 2: parallel sample-partitioned scatter (32 consecutive sites per sample -> 32x fewer L3 misses)
+				// Build shared top-255 GLCodec dictionary from the first non-empty diploid batch
+				if (!codec_ready && H.max_ploidy > 1) {
+					std::unordered_map<uint32_t, uint64_t> freq;
+					const int n_samp = std::min(n_tar, 1024);
+					for (int s = 0; s < n_samp; ++s) {
+						const int i = (int)((long long)s * n_tar / n_samp);
+						if (G.vecG[i]->ploidy != 2) continue;
+						const size_t off = (size_t)i * (size_t)max_ploidyP1;
+						for (int b = 0; b < nb; ++b) {
+							if (!batch_valid[b]) continue;
+							unsigned char g0, g1, g2;
+							if (use_gl) {
+								const float * pf = batch_gl[b] + off;
+								if (bcf_float_is_missing(pf[0]) || bcf_float_is_vector_end(pf[0])) continue;
+								if (bcf_float_is_missing(pf[1]) || bcf_float_is_vector_end(pf[1])) continue;
+								if (bcf_float_is_missing(pf[2]) || bcf_float_is_vector_end(pf[2])) continue;
+								const long int l0 = lroundf(-10 * pf[0]), l1 = lroundf(-10 * pf[1]), l2 = lroundf(-10 * pf[2]);
+								if (l0 < 0 || l1 < 0 || l2 < 0) continue;
+								g0 = (unsigned char)std::min(l0, 255l);
+								g1 = (unsigned char)std::min(l1, 255l);
+								g2 = (unsigned char)std::min(l2, 255l);
+							} else {
+								const int * p = batch_pl[b] + off;
+								if (p[0] == bcf_int32_missing || p[0] == bcf_int32_vector_end) continue;
+								if (p[1] == bcf_int32_missing || p[1] == bcf_int32_vector_end) continue;
+								if (p[2] == bcf_int32_missing || p[2] == bcf_int32_vector_end) continue;
+								if (p[0] < 0 || p[1] < 0 || p[2] < 0) continue;
+								g0 = (unsigned char)std::min(p[0], 255);
+								g1 = (unsigned char)std::min(p[1], 255);
+								g2 = (unsigned char)std::min(p[2], 255);
+							}
+							if (!(g0 == g1 && g0 == g2)) {
+								const uint32_t k = (uint32_t)g0 | ((uint32_t)g1 << 8) | ((uint32_t)g2 << 16);
+								++freq[k];
+							}
+						}
+					}
+					if (!freq.empty()) {
+						std::vector<std::pair<uint64_t, uint32_t>> items;
+						items.reserve(freq.size());
+						for (const auto & kv : freq) items.emplace_back(kv.second, kv.first);
+						std::sort(items.begin(), items.end(), [](const auto & a, const auto & b) {
+							return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+						});
+						const int n_ent = (int)std::min<size_t>(255, items.size());
+						G.gl_codec = GLCodec();
+						G.gl_codec.n_entries = n_ent;
+						for (int idx = 0; idx < n_ent; ++idx) {
+							const uint32_t k = items[idx].second;
+							const unsigned char g0 = (unsigned char)(k & 0xFFu);
+							const unsigned char g1 = (unsigned char)((k >> 8) & 0xFFu);
+							const unsigned char g2 = (unsigned char)((k >> 16) & 0xFFu);
+							G.gl_codec.tbl[idx][0] = g0;
+							G.gl_codec.tbl[idx][1] = g1;
+							G.gl_codec.tbl[idx][2] = g2;
+							uint32_t slot = GLCodec::hash3(g0, g1, g2) & 4095u;
+							while (G.gl_codec.lut[slot] != 0xFFFFu) slot = (slot + 1u) & 4095u;
+							G.gl_codec.lut[slot] = (uint16_t)idx;
+						}
+						codec_ready = true;
+					}
+				}
+
+				// Ensure batch order is strictly sorted by variant index (handles rare dup-pos reordering)
+				int order[BATCH];
+				bool need_sort = false;
+				for (int b = 0; b < nb; ++b) {
+					order[b] = b;
+					if (b > 0 && batch_site[b] < batch_site[b - 1]) need_sort = true;
+				}
+				if (need_sort) {
+					std::stable_sort(order, order + nb, [&](int a, int b) { return batch_site[a] < batch_site[b]; });
+				}
+				const int batch_max_before = max_seen_site;
+				int batch_max_after = max_seen_site;
+				for (int oi = 0; oi < nb; ++oi) {
+					if (batch_site[order[oi]] > batch_max_after) batch_max_after = batch_site[order[oi]];
+				}
+				const GLCodec * codec_ptr = &G.gl_codec;
+
+				// Phase 2: parallel sample-partitioned streaming encode & scatter
 				run_local_par([&](int tid) {
 					const int i_beg = (int)((long long)tid * n_tar / P);
 					const int i_end = (int)((long long)(tid + 1) * n_tar / P);
 					for (int i = i_beg; i < i_end; ++i) {
 						genotype * gi = G.vecG[i];
 						const int ploidy = gi->ploidy;
-						const int stride = ploidy + 1;
-						unsigned char * gl_base = gi->GL.data();
 						std::vector<bool> & flat = gi->flat;
+						std::vector<unsigned char> & glv = gi->GL;
+						std::vector<unsigned char> & gl_esc = gi->GL_esc;
+						const bool is_dict = (gi->gl_mode == 2);
 						const size_t off = (size_t)i * (size_t)max_ploidyP1;
+						int cur_max = batch_max_before;
 
-						if (use_gl) {
-							for (int b = 0; b < nb; ++b) {
-								if (!batch_valid[b]) continue;
+						for (int oi = 0; oi < nb; ++oi) {
+							const int b = order[oi];
+							if (!batch_valid[b]) continue;
+							unsigned char g0 = 0, g1 = 0, g2 = 0;
+							if (use_gl) {
 								const float * ptr_f = batch_gl[b] + off;
 								if (bcf_float_is_missing(ptr_f[0]) || bcf_float_is_vector_end(ptr_f[0])) continue;
 								if (bcf_float_is_missing(ptr_f[1]) || bcf_float_is_vector_end(ptr_f[1])) continue;
@@ -475,16 +626,10 @@ void genotype_reader::readTarGenotypes(std::string fmain, int nthreads)
 									}
 									return;
 								}
-								const int sidx = batch_site[b];
-								unsigned char * gl = gl_base + stride * sidx;
-								gl[0] = (unsigned char)std::min(l0, 255l);
-								gl[1] = (unsigned char)std::min(l1, 255l);
-								if (ploidy > 1) gl[2] = (unsigned char)std::min(l2, 255l);
-								if (!(gl[0] == gl[1] && gl[0] == gl[ploidy])) flat[sidx] = false;
-							}
-						} else {
-							for (int b = 0; b < nb; ++b) {
-								if (!batch_valid[b]) continue;
+								g0 = (unsigned char)std::min(l0, 255l);
+								g1 = (unsigned char)std::min(l1, 255l);
+								if (ploidy > 1) g2 = (unsigned char)std::min(l2, 255l);
+							} else {
 								const int * ptr = batch_pl[b] + off;
 								if (ptr[0] == bcf_int32_missing || ptr[0] == bcf_int32_vector_end) continue;
 								if (ptr[1] == bcf_int32_missing || ptr[1] == bcf_int32_vector_end) continue;
@@ -500,16 +645,45 @@ void genotype_reader::readTarGenotypes(std::string fmain, int nthreads)
 									}
 									return;
 								}
-								const int sidx = batch_site[b];
-								unsigned char * gl = gl_base + stride * sidx;
-								gl[0] = (unsigned char)std::min(ptr[0], 255);
-								gl[1] = (unsigned char)std::min(ptr[1], 255);
-								if (ploidy > 1) gl[2] = (unsigned char)std::min(ptr[2], 255);
-								if (!(gl[0] == gl[1] && gl[0] == gl[ploidy])) flat[sidx] = false;
+								g0 = (unsigned char)std::min(ptr[0], 255);
+								g1 = (unsigned char)std::min(ptr[1], 255);
+								if (ploidy > 1) g2 = (unsigned char)std::min(ptr[2], 255);
 							}
+							const int sidx = batch_site[b];
+							const bool is_flat = (g0 == g1 && g0 == (ploidy > 1 ? g2 : g1));
+							if (is_flat) {
+								if (__builtin_expect(!flat[sidx], 0)) {
+									// Rare duplicate (POS,REF,ALT) record overwriting prior non-flat with flat
+									insert_or_replace_gl(gi, sidx, g0, g1, g2, true);
+								}
+								continue;
+							}
+
+							const bool was_nonflat = !flat[sidx];
+							if (__builtin_expect(sidx > cur_max && !was_nonflat, 1)) {
+								if (is_dict) {
+									const uint8_t c = codec_ptr->encode(g0, g1, g2);
+									glv.push_back(c);
+									if (__builtin_expect(c == 255u, 0)) {
+										gl_esc.push_back(g0);
+										gl_esc.push_back(g1);
+										gl_esc.push_back(g2);
+									}
+								} else {
+									glv.push_back(g0);
+									glv.push_back(g1);
+									if (ploidy > 1) glv.push_back(g2);
+								}
+								cur_max = sidx;
+							} else {
+								insert_or_replace_gl(gi, sidx, g0, g1, g2, was_nonflat);
+								if (sidx > cur_max) cur_max = sidx;
+							}
+							flat[sidx] = false;
 						}
 					}
 				});
+				max_seen_site = batch_max_after;
 				nb = 0;
 			};
 
@@ -539,6 +713,45 @@ void genotype_reader::readTarGenotypes(std::string fmain, int nthreads)
 			}
 			if (val_err.empty()) flush_batch();
 
+			// Exact-shrink streamed GL/GL_esc capacity in parallel (and fall back to raw gl_mode=1 if escape rate >= 66.7%)
+			if (val_err.empty()) {
+				run_local_par([&](int tid) {
+					const int i_beg = (int)((long long)tid * n_tar / P);
+					const int i_end = (int)((long long)(tid + 1) * n_tar / P);
+					for (int i = i_beg; i < i_end; ++i) {
+						genotype * gi = G.vecG[i];
+						if (gi->gl_mode == 2 && !gi->GL.empty() && gi->GL_esc.size() >= gi->GL.size() * 2) {
+							const size_t n_nf = gi->GL.size();
+							std::vector<unsigned char> raw;
+							raw.reserve(n_nf * 3);
+							const unsigned char * codes = gi->GL.data();
+							const unsigned char * esc = gi->GL_esc.data();
+							const GLCodec * codec = gi->gl_codec;
+							size_t eptr = 0;
+							for (size_t j = 0; j < n_nf; ++j) {
+								const uint8_t c = codes[j];
+								const unsigned char * g = (c < 255u) ? codec->tbl[c] : (esc + eptr);
+								if (c == 255u) eptr += 3;
+								raw.push_back(g[0]);
+								raw.push_back(g[1]);
+								raw.push_back(g[2]);
+							}
+							gi->GL.swap(raw);
+							std::vector<unsigned char>().swap(gi->GL_esc);
+							gi->gl_mode = 1;
+							gi->gl_codec = nullptr;
+						} else {
+							if (gi->GL.capacity() > gi->GL.size()) {
+								std::vector<unsigned char>(gi->GL).swap(gi->GL);
+							}
+							if (gi->GL_esc.capacity() > gi->GL_esc.size()) {
+								std::vector<unsigned char>(gi->GL_esc).swap(gi->GL_esc);
+							}
+						}
+					}
+				});
+			}
+
 			{
 				std::lock_guard<std::mutex> lk(pmtx);
 				pstop = true;
@@ -550,6 +763,9 @@ void genotype_reader::readTarGenotypes(std::string fmain, int nthreads)
 				free(batch_pl[b]);
 				free(batch_gl[b]);
 			}
+#ifdef __GLIBC__
+			malloc_trim(0);
+#endif
 			if (!val_err.empty()) {
 				bcf_sr_destroy(sr);
 				vrb.error(val_err);
@@ -820,7 +1036,7 @@ int genotype_reader::parseTarGenotypes(std::string fmain, int nthreads, const st
 	return err;
 }
 
-void genotype_reader::set_ploidy_tar()
+void genotype_reader::set_ploidy_tar(bool defer_gl)
 {
 	M.tar_ploidy = std::vector<int> (M.n_tar_samples,2);
 	M.tar_ind2gt = std::vector<int> (M.n_tar_samples);
@@ -871,7 +1087,8 @@ void genotype_reader::set_ploidy_tar()
 	G.n_ind = H.n_tar_samples;
 	for (unsigned int i = 0 ; i < M.n_tar_samples ; i ++) {
 		G.vecG[i] = new genotype (M.tar_sample_names[i], i, H.n_tot_sites, H.tar_ploidy[i], H.tar_ind2hapid[i]);
-		G.vecG[i]->allocate();
+		if (defer_gl) G.vecG[i]->allocate_no_gl();
+		else G.vecG[i]->allocate();
 	}
 }
 

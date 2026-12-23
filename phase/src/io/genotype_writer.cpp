@@ -235,8 +235,8 @@ void genotype_writer::writeGenotypes(const std::string fname, OutputFormat outpu
 					const auto & svec = G.vecG[i]->stored_data;
 					const int sz = (int)svec.size();
 					int ptr = ptr_gps[i];
-					while (ptr < sz && svec[ptr].idx < l1) {
-						my_b[svec[ptr].idx - l0].push_back({i, svec[ptr]});
+					while (ptr < sz && svec[ptr].getIdx() < l1) {
+						my_b[svec[ptr].getIdx() - l0].push_back({i, svec[ptr]});
 						++ptr;
 					}
 					ptr_gps[i] = ptr;
@@ -286,7 +286,7 @@ void genotype_writer::writeGenotypes(const std::string fname, OutputFormat outpu
 								gp2 = sd.getGp2();
 								ds = gp1 + 2.0f * gp2;
 								if (gp1 > gp0 && gp1 > gp2) {
-									const bool hds = sd.hds;
+									const bool hds = sd.getHds();
 									genotypes[(size_t)max_ploidy * i + hds] = gt_phased_1;
 									genotypes[(size_t)max_ploidy * i + (1 - hds)] = gt_phased_0;
 								} else {
@@ -425,7 +425,7 @@ void genotype_writer::writeGenotypes(const std::string fname, OutputFormat outpu
 				float * p_out = &posteriors[gp_stride * i];
 				const int ptr = ptr_gps[i];
 
-				if (ptr < (int)gi->stored_data.size() && gi->stored_data[ptr].idx == l)
+				if (ptr < (int)gi->stored_data.size() && gi->stored_data[ptr].getIdx() == l)
 				{
 					const auto & sd = gi->stored_data[ptr];
 					ptr_gps[i] = ptr + 1;
@@ -438,7 +438,7 @@ void genotype_writer::writeGenotypes(const std::string fname, OutputFormat outpu
 						ds = gp1 + 2.0f * gp2;
 						if (gp1 > gp0 && gp1 > gp2)
 						{
-							const bool hds = sd.hds;
+							const bool hds = sd.getHds();
 							genotypes[max_ploidy * i + hds] = gt_phased_1;
 							genotypes[max_ploidy * i + (1 - hds)] = gt_phased_0;
 						}
@@ -617,7 +617,7 @@ void genotype_writer::writeGenotypesBgen(const std::string fname, OutputFormat o
 			float gp0 = 1.0f, gp1 = 0.0f, gp2 = 0.0f;
 
 			// Genotype is NOT 100% certain Ref/Ref
-			if ((ptr_gps[i]<G.vecG[i]->stored_data.size()) && (G.vecG[i]->stored_data[ptr_gps[i]].idx==l))
+			if ((ptr_gps[i]<G.vecG[i]->stored_data.size()) && (G.vecG[i]->stored_data[ptr_gps[i]].getIdx()==l))
 			{
 				gp0 = G.vecG[i]->stored_data[ptr_gps[i]].gp0;
 				gp1 = G.vecG[i]->stored_data[ptr_gps[i]].gp1;

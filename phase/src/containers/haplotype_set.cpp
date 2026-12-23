@@ -172,7 +172,6 @@ void haplotype_set::allocate()
 	SvarTar = std::vector < std::vector < int > > (n_tot_sites);
 	SindTarGL = std::vector < std::vector < int > > (n_tar_samples);
 
-	pbwt_states = std::vector<std::vector<std::vector<int>>>(n_tar_samples, std::vector<std::vector<int>>());
 	list_states = std::vector<std::vector<int>>(n_tar_haps);
 }
 
@@ -186,7 +185,6 @@ void haplotype_set::allocate_hap_only()
 	SvarTar = std::vector < std::vector < int > > (n_tot_sites);
 	SindTarGL = std::vector < std::vector < int > > (n_tar_samples);
 
-	pbwt_states = std::vector<std::vector<std::vector<int>>>(n_tar_samples, std::vector<std::vector<int>>());
 	list_states = std::vector<std::vector<int>>(n_tar_haps);
 }
 
@@ -206,33 +204,61 @@ void haplotype_set::initRareTar(const genotype_set & G, const variant_map& M) {
 	{
 		const int ploidy = G.vecG[i]->ploidy;
 		const int ploidyP1 = ploidy +1;
-		std::vector<unsigned char>& gls = G.vecG[i]->GL;
+		const uint8_t gl_mode = G.vecG[i]->gl_mode;
+		const unsigned char * __restrict__ gls = G.vecG[i]->GL.data();
+		const unsigned char * __restrict__ gl_esc = G.vecG[i]->GL_esc.data();
+		const GLCodec * codec = G.vecG[i]->gl_codec;
 		std::vector<bool>& flat = G.vecG[i]->flat;
 
 		//Clear rare alleles
 		SindTarGL[i].clear();
 
 		int counter_tot =0;
+		size_t gptr = 0, eptr = 0;
 		for (int v = 0, vc = 0  ; v < n_tot_sites ; v ++)
 		{
 			if (flat[v]) continue;
 
+			const unsigned char * g;
+			if (gl_mode == 2) {
+				const uint8_t c = gls[gptr++];
+				g = (c < 255u) ? codec->tbl[c] : (gl_esc + eptr);
+				if (c == 255u) eptr += 3;
+			} else if (gl_mode == 1) {
+				g = gls + gptr;
+				gptr += ploidyP1;
+			} else {
+				g = gls + (size_t)ploidyP1 * v;
+			}
+
 			const int maj_gt = 2*major_alleles[v];
 			if (!flag_common[v] && !M.vec_pos[v]->LQ)
 			{
-				if (gls[ploidyP1*v+1] <= gls[ploidyP1*v+maj_gt] || gls[ploidyP1*v+2-maj_gt] <=  gls[ploidyP1*v+maj_gt])
+				if (ploidy == 1)
+				{
+					const int maj_a = (int)major_alleles[v];
+					const int min_a = 1 - maj_a;
+					if (g[min_a] <= g[maj_a])
+					{
+						counter_tot++;
+						const float af = M.vec_pos[v]->calt * 1.0f / n_ref_haps;
+						const float post0 = unphred[g[0]] * (1.0f - af);
+						const float post1 = unphred[g[1]] * af;
+						if ((maj_a == 0) ? (post1 > post0) : (post0 > post1)) SindTarGL[i].push_back(v);
+					}
+				}
+				else if (g[1] <= g[maj_gt] || g[2-maj_gt] <= g[maj_gt])
 				{
 					counter_tot++;
 					//let's perform calling
-					tmp[0]=unphred[gls[ploidyP1*v]];
-					tmp[1]=unphred[gls[ploidyP1*v+1]];
-					tmp[2]=ploidy > 1? unphred[gls[ploidyP1*v+2]] : 0.0f;
+					tmp[0]=unphred[g[0]];
+					tmp[1]=unphred[g[1]];
+					tmp[2]=unphred[g[2]];
 
 					sum = tmp[0] + tmp[1] + tmp[2];
 					tmp[0] /= sum;
 					tmp[1] /= sum;
 					tmp[2] /= sum;
-					//TODO //FIXME ploidy=1?
 					const float af = M.vec_pos[v]->calt *1.0 / n_ref_haps;
 
 					tmp[0] *= (1.0f-af)*(1.0f-af);
@@ -269,6 +295,7 @@ void haplotype_set::initRareTarParallel(const genotype_set & G, const variant_ma
 	struct RareSiteInfo {
 		int v;
 		int maj_gt;
+		float af, om;
 		float p0, p1, p2;
 	};
 	std::vector<RareSiteInfo> rare_sites;
@@ -278,7 +305,7 @@ void haplotype_set::initRareTarParallel(const genotype_set & G, const variant_ma
 		if (!flag_common[v] && !M.vec_pos[v]->LQ) {
 			const float af = (float)(M.vec_pos[v]->calt * 1.0 / n_ref_haps);
 			const float om = 1.0f - af;
-			rare_sites.push_back({v, 2 * (int)major_alleles[v], om * om, 2.0f * af * om, af * af});
+			rare_sites.push_back({v, 2 * (int)major_alleles[v], af, om, om * om, 2.0f * af * om, af * af});
 		}
 	}
 	(void)inv_nref;
@@ -295,19 +322,50 @@ void haplotype_set::initRareTarParallel(const genotype_set & G, const variant_ma
 			const genotype * gi = G.vecG[i];
 			const int ploidy = gi->ploidy;
 			const int ploidyP1 = ploidy + 1;
+			const uint8_t gl_mode = gi->gl_mode;
 			const unsigned char * __restrict__ gls = gi->GL.data();
+			const unsigned char * __restrict__ gl_esc = gi->GL_esc.data();
+			const GLCodec * codec = gi->gl_codec;
 			const std::vector<bool> & flat = gi->flat;
 			auto & out = SindTarGL[i];
 			out.clear();
+			int cur_l = 0;
+			size_t gptr = 0, eptr = 0;
 			for (int r = 0; r < n_rare; ++r) {
 				const int v = rs[r].v;
 				if (flat[v]) continue;
+				const unsigned char * g;
+				if (gl_mode == 2) {
+					for (; cur_l < v; ++cur_l) {
+						if (!flat[cur_l] && gls[gptr++] == 255u) eptr += 3;
+					}
+					const uint8_t c = gls[gptr++];
+					g = (c < 255u) ? codec->tbl[c] : (gl_esc + eptr);
+					if (c == 255u) eptr += 3;
+					cur_l = v + 1;
+				} else if (gl_mode == 1) {
+					for (; cur_l < v; ++cur_l) {
+						if (!flat[cur_l]) gptr += ploidyP1;
+					}
+					g = gls + gptr;
+					gptr += ploidyP1;
+					cur_l = v + 1;
+				} else {
+					g = gls + (size_t)ploidyP1 * v;
+				}
 				const int maj_gt = rs[r].maj_gt;
-				const unsigned char * g = gls + ploidyP1 * v;
-				if (g[1] <= g[maj_gt] || g[2 - maj_gt] <= g[maj_gt]) {
+				if (ploidy == 1) {
+					const int maj_a = maj_gt >> 1;
+					const int min_a = 1 - maj_a;
+					if (g[min_a] <= g[maj_a]) {
+						const float post0 = unphred[g[0]] * rs[r].om;
+						const float post1 = unphred[g[1]] * rs[r].af;
+						if ((maj_a == 0) ? (post1 > post0) : (post0 > post1)) out.push_back(v);
+					}
+				} else if (g[1] <= g[maj_gt] || g[2 - maj_gt] <= g[maj_gt]) {
 					float t0 = unphred[g[0]];
 					float t1 = unphred[g[1]];
-					float t2 = (ploidy > 1) ? unphred[g[2]] : 0.0f;
+					float t2 = unphred[g[2]];
 					float s = t0 + t1 + t2;
 					t0 /= s; t1 /= s; t2 /= s;
 					t0 *= rs[r].p0;
@@ -561,12 +619,21 @@ void haplotype_set::allocatePBWT(const int _pbwt_depth, const float _pbwt_modulo
 	nstored = pbwt_grp.size();
 
 	K=pbwt_depth;
-	for(int i = 0 ; i < n_tar_samples ; ++i)
-	{
-		for (int j = 0; j<K; ++j)
-		{
-			pbwt_states[i].push_back(std::vector<int>());
-			pbwt_states[i].back().reserve(tar_ploidy[i]*nstored*2);
+	if (use_pbwt16) {
+		pbwt_states.clear();
+		pbwt_states16.assign(n_tar_samples, std::vector<std::vector<uint16_t>>());
+		for (int i = 0; i < n_tar_samples; ++i) {
+			pbwt_states16[i].resize(K);
+			for (int j = 0; j < K; ++j)
+				pbwt_states16[i][j].reserve(tar_ploidy[i]*nstored*2);
+		}
+	} else {
+		pbwt_states16.clear();
+		pbwt_states.assign(n_tar_samples, std::vector<std::vector<int>>());
+		for (int i = 0; i < n_tar_samples; ++i) {
+			pbwt_states[i].resize(K);
+			for (int j = 0; j < K; ++j)
+				pbwt_states[i][j].reserve(tar_ploidy[i]*nstored*2);
 		}
 	}
 	vrb.bullet("Size PBWT (" + stb.str(Ypacked.size()/(1024*1024)) + " Mb) / pbwt-depth=" +  std::to_string(K) + " / n_stored=" + std::to_string(nstored));
@@ -606,8 +673,13 @@ void haplotype_set::matchHapsFromCompressedPBWTSmall(const variant_map & M, cons
 		g_k[e] = n_ref_haps;
 		pbwt_index[e] = rng.getInt(0,n_ref_haps-1);
 	}
-	for (int e = 0 ; e < n_tar_samples ; e ++)
-		for (int j = 0; j<K; ++j) pbwt_states[e][j].clear();
+	if (use_pbwt16) {
+		for (int e = 0 ; e < n_tar_samples ; e ++)
+			for (int j = 0; j<K; ++j) pbwt_states16[e][j].clear();
+	} else {
+		for (int e = 0 ; e < n_tar_samples ; e ++)
+			for (int j = 0; j<K; ++j) pbwt_states[e][j].clear();
+	}
 
 	int ref_rac_l_com=0, prev_ref_rac_l_com=0;
 	int ref_rac_l_rare=0, prev_ref_rac_l_rare=0;
@@ -730,9 +802,15 @@ void haplotype_set::matchHapsFromCompressedPBWTSmallParallelImpl(const variant_m
 		const int h_end = (s_end < (int)n_tar_samples) ? tar_ind2hapid[s_end] : (int)n_tar_haps;
 		const int n_lh = h_end - h_beg;
 
-		for (int s = s_beg; s < s_end; ++s)
-			for (int j = 0; j < K_local; ++j)
-				pbwt_states[s][j].clear();
+		if constexpr (sizeof(PbwtIdxT) == 2) {
+			for (int s = s_beg; s < s_end; ++s)
+				for (int j = 0; j < K_local; ++j)
+					pbwt_states16[s][j].clear();
+		} else {
+			for (int s = s_beg; s < s_end; ++s)
+				for (int j = 0; j < K_local; ++j)
+					pbwt_states[s][j].clear();
+		}
 
 		// Per-worker PBWT state (uint16_t for <=65535 haps, uint32_t for UKB-scale >65535 haps)
 		std::vector<PbwtIdxT> A_arr(n_ref), B_arr(n_ref);
@@ -771,15 +849,29 @@ void haplotype_set::matchHapsFromCompressedPBWTSmallParallelImpl(const variant_m
 			else if (d_up < K_local) nh_down += K_local - d_up;
 			else nh_up += K_local - d_down;
 			const int max_hh = std::max(nh_up, nh_down);
-			auto & st = pbwt_states[sample];
-			for (int o = 0, od = 0, ou = 0; o < max_hh; ++o) {
-				if (od < nh_down) {
-					const int idx = p_idx + od;
-					if (idx < n_ref && ((idx >= ref_rac_l) == a)) { st[o].push_back((int)arr[idx]); ++od; }
+			if constexpr (sizeof(PbwtIdxT) == 2) {
+				auto & st = pbwt_states16[sample];
+				for (int o = 0, od = 0, ou = 0; o < max_hh; ++o) {
+					if (od < nh_down) {
+						const int idx = p_idx + od;
+						if (idx < n_ref && ((idx >= ref_rac_l) == a)) { st[o].push_back((uint16_t)arr[idx]); ++od; }
+					}
+					if (ou < nh_up) {
+						const int idx = p_idx - (ou + 1);
+						if (idx >= 0 && ((idx >= ref_rac_l) == a)) { st[o].push_back((uint16_t)arr[idx]); ++ou; }
+					}
 				}
-				if (ou < nh_up) {
-					const int idx = p_idx - (ou + 1);
-					if (idx >= 0 && ((idx >= ref_rac_l) == a)) { st[o].push_back((int)arr[idx]); ++ou; }
+			} else {
+				auto & st = pbwt_states[sample];
+				for (int o = 0, od = 0, ou = 0; o < max_hh; ++o) {
+					if (od < nh_down) {
+						const int idx = p_idx + od;
+						if (idx < n_ref && ((idx >= ref_rac_l) == a)) { st[o].push_back((int)arr[idx]); ++od; }
+					}
+					if (ou < nh_up) {
+						const int idx = p_idx - (ou + 1);
+						if (idx >= 0 && ((idx >= ref_rac_l) == a)) { st[o].push_back((int)arr[idx]); ++ou; }
+					}
 				}
 			}
 		};
@@ -1279,7 +1371,7 @@ void haplotype_set::selectK16(const int htr, const int k, const int ref_rac_l, c
 			const int idx = pbwt_idx+od;
 			if (idx < n_ref_haps && ((idx >= ref_rac_l) == a))
 			{
-				pbwt_states[sample][o].push_back(pbwt_array[idx]);
+				pbwt_states16[sample][o].push_back(pbwt_array[idx]);
 				++od;
 			}
 		}
@@ -1288,7 +1380,7 @@ void haplotype_set::selectK16(const int htr, const int k, const int ref_rac_l, c
 			const int idx = pbwt_idx-(ou+1);
 			if (idx >= 0 && ((idx >= ref_rac_l) == a))
 			{
-				pbwt_states[sample][o].push_back(pbwt_array[idx]);
+				pbwt_states16[sample][o].push_back(pbwt_array[idx]);
 				++ou;
 			}
 		}
@@ -1694,14 +1786,20 @@ void haplotype_set::selectKrare(const int htr, const int k, const int ref_rac_l,
 		{
 			const int idx = pbwt_idx+od;
 			if (idx < n_ref_haps && ((idx >= ref_rac_l) == a))
-				pbwt_states[sample][o].push_back(pbwt_array[idx]);
+			{
+				if (use_pbwt16) pbwt_states16[sample][o].push_back((uint16_t)pbwt_array[idx]);
+				else pbwt_states[sample][o].push_back(pbwt_array[idx]);
+			}
 			++od;
 		}
 		if (ou < nh_up)
 		{
 			const int idx = pbwt_idx-(ou+1);
 			if (idx >= 0 && ((idx >= ref_rac_l) == a))
-				pbwt_states[sample][o].push_back(pbwt_array[idx]);
+			{
+				if (use_pbwt16) pbwt_states16[sample][o].push_back((uint16_t)pbwt_array[idx]);
+				else pbwt_states[sample][o].push_back(pbwt_array[idx]);
+			}
 			++ou;
 		}
 	}

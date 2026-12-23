@@ -55,6 +55,7 @@ void caller::write_files_and_finalise() {
 	{
 		const int n_ind = (int)G.vecG.size();
 		const int n_pbwt = (int)H.pbwt_states.size();
+		const int n_pbwt16 = (int)H.pbwt_states16.size();
 		const int n_work = std::max(1, pool_nthreads);
 		run_parallel([&](int tid) {
 			const int i_beg = (int)((long long)tid * n_ind / n_work);
@@ -62,12 +63,16 @@ void caller::write_files_and_finalise() {
 			for (int i = i_beg; i < i_end; ++i) {
 				genotype * gi = G.vecG[i];
 				release_vec(gi->GL);
+				release_vec(gi->GL_esc);
 				release_vec(gi->flat);
 				release_vec(gi->H0);
 				release_vec(gi->H1);
 			}
 			if (n_pbwt == n_ind) {
 				for (int i = i_beg; i < i_end; ++i) release_vec(H.pbwt_states[i]);
+			}
+			if (n_pbwt16 == n_ind) {
+				for (int i = i_beg; i < i_end; ++i) release_vec(H.pbwt_states16[i]);
 			}
 		});
 		for (auto * p : HMM) delete p;
@@ -90,6 +95,7 @@ void caller::write_files_and_finalise() {
 		release_vec(H.Ypacked);
 		release_vec(H.A_small_idx);
 		release_vec(H.pbwt_states);
+		release_vec(H.pbwt_states16);
 		release_vec(H.pbwt_array_A);
 		release_vec(H.pbwt_array_B);
 		release_vec(H.pbwt_array_A16);

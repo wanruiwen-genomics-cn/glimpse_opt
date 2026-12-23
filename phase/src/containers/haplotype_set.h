@@ -95,6 +95,8 @@ public:
 	int counter_rare_restarts;
 
 	std::vector<std::vector<std::vector<int>>> pbwt_states;
+	// P5b/P10: compact uint16_t PBWT state lists when n_ref_haps <= 65535 (50% smaller RAM & L2/L3 traffic)
+	std::vector<std::vector<std::vector<uint16_t>>> pbwt_states16;
 	std::vector<int> init_states_flat;
 	std::vector<size_t> init_states_off;
 	std::vector<std::vector<int>> list_states;

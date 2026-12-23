@@ -61,7 +61,7 @@ public:
 	//void readInitializingSamples(string);
 	void readSamplesFilePloidy(std::string);
 	void set_ploidy_ref(bcf_srs_t * sr, int id_ref);
-	void set_ploidy_tar();
+	void set_ploidy_tar(bool defer_gl = false);
 
 	void readGenotypes(std::string , std::string , int nthreads);
 

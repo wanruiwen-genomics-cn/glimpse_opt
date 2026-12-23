@@ -193,13 +193,21 @@ void conditioning_set::compactSelection(const int ind, const int iter, fast_loca
 		const size_t k_pbwt = (size_t)std::max(Kpbwt/10,350);
 		const uint32_t stamp = next_stamp();
 		uint32_t * __restrict__ seen = seen_hap.data();
-		for (int i=0; i<(int)H.pbwt_states[ind].size() && (idxHaps_ref.size() < k_pbwt || i<=1); ++i) {
-			const auto & vec = H.pbwt_states[ind][i];
-			for (int j=(int)vec.size()-1; j>=0; --j) {
-				const unsigned int h = (unsigned int)vec[j];
-				if (seen[h] != stamp) {
-					seen[h] = stamp;
-					idxHaps_ref.push_back(h);
+		if (!H.pbwt_states16.empty()) {
+			const auto & pbs = H.pbwt_states16[ind];
+			for (int i=0; i<(int)pbs.size() && (idxHaps_ref.size() < k_pbwt || i<=1); ++i) {
+				const auto & vec = pbs[i];
+				for (int j=(int)vec.size()-1; j>=0; --j) {
+					const unsigned int h = (unsigned int)vec[j];
+					if (seen[h] != stamp) { seen[h] = stamp; idxHaps_ref.push_back(h); }
+				}
+			}
+		} else {
+			for (int i=0; i<(int)H.pbwt_states[ind].size() && (idxHaps_ref.size() < k_pbwt || i<=1); ++i) {
+				const auto & vec = H.pbwt_states[ind][i];
+				for (int j=(int)vec.size()-1; j>=0; --j) {
+					const unsigned int h = (unsigned int)vec[j];
+					if (seen[h] != stamp) { seen[h] = stamp; idxHaps_ref.push_back(h); }
 				}
 			}
 		}
@@ -210,13 +218,21 @@ void conditioning_set::compactSelection(const int ind, const int iter, fast_loca
 		const size_t k_lim = (size_t)Kpbwt;
 		const uint32_t stamp = next_stamp();
 		uint32_t * __restrict__ seen = seen_hap.data();
-		for (int i=0; i<(int)H.pbwt_states[ind].size() && idxHaps_ref.size() < k_lim; ++i) {
-			const auto & vec = H.pbwt_states[ind][i];
-			for (int j=(int)vec.size()-1; j>=0 && idxHaps_ref.size() < k_lim; --j) {
-				const unsigned int h = (unsigned int)vec[j];
-				if (seen[h] != stamp) {
-					seen[h] = stamp;
-					idxHaps_ref.push_back(h);
+		if (!H.pbwt_states16.empty()) {
+			const auto & pbs = H.pbwt_states16[ind];
+			for (int i=0; i<(int)pbs.size() && idxHaps_ref.size() < k_lim; ++i) {
+				const auto & vec = pbs[i];
+				for (int j=(int)vec.size()-1; j>=0 && idxHaps_ref.size() < k_lim; --j) {
+					const unsigned int h = (unsigned int)vec[j];
+					if (seen[h] != stamp) { seen[h] = stamp; idxHaps_ref.push_back(h); }
+				}
+			}
+		} else {
+			for (int i=0; i<(int)H.pbwt_states[ind].size() && idxHaps_ref.size() < k_lim; ++i) {
+				const auto & vec = H.pbwt_states[ind][i];
+				for (int j=(int)vec.size()-1; j>=0 && idxHaps_ref.size() < k_lim; --j) {
+					const unsigned int h = (unsigned int)vec[j];
+					if (seen[h] != stamp) { seen[h] = stamp; idxHaps_ref.push_back(h); }
 				}
 			}
 		}
